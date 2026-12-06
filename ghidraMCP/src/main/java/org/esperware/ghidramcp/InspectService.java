@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Thread-safe read-only query service backing all 9 read MCP tools and WebUI inspection endpoints. */
 final class InspectService {
-    private static final int DECOMPILE_TIMEOUT_SEC = 30;
+    private static final int DECOMPILE_TIMEOUT_SEC = ProgramAnalyzer.DECOMPILE_TIMEOUT_SEC;
     private static final int SEARCH_DECOMPILE_TIMEOUT_SEC = 2;
     private static final long PSEUDOCODE_SEARCH_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(3);
     private static final int PSEUDOCODE_SLICE_CHARS = 24_000;
@@ -109,6 +109,7 @@ final class InspectService {
         out.put("binary_name", ws.binaryName());
         out.put("binary_sha256", ws.binarySha256());
         out.put("ghidra_version", ws.ghidraVersion());
+        out.put("analysis_version", ws.analysisVersion());
         out.put("format", p.getExecutableFormat());
         out.put("language", p.getLanguageID().getIdAsString());
         out.put("compiler", p.getCompilerSpec().getCompilerSpecID().getIdAsString());

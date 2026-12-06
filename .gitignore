@@ -4,6 +4,7 @@
 .audit
 artifacts/build/
 .tmp/
+reports/
 
 # Pi workspaces and local Pi config
 .runs/

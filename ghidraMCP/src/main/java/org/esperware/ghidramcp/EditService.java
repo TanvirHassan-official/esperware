@@ -56,7 +56,7 @@ import java.util.regex.Pattern;
 
 /** Write-enabled mutation service enforcing AccessMode, CAS version checks, transactions, and inverse ops. */
 final class EditService {
-    private static final int DECOMPILE_TIMEOUT_SEC = 30;
+    private static final int DECOMPILE_TIMEOUT_SEC = ProgramAnalyzer.DECOMPILE_TIMEOUT_SEC;
     private static final int MAX_BATCH_OPS = 50;
     private static final int MAX_AUTO_GLOBAL_REFS = 10;
     private static final Pattern SIG_NAME_PATTERN = Pattern.compile("^(.*?)\\b([A-Za-z_][A-Za-z0-9_]*)$");
@@ -830,14 +830,18 @@ final class EditService {
     private Map<String, Object> setSignatureOp(Map<String, Object> op, BatchVars vars) throws Exception {
         Program p = ws.program();
         Function fn = ws.resolveFunction(ApiError.reqStr(op, "target"));
-        String oldSig = fn.getPrototypeString(false, true);
+        String oldSig = fn.getPrototypeString(false, false);
         String oldCc = fn.getCallingConventionName();
         String oldName = fn.getName();
-        boolean defaultName = fn.getSymbol().getSource() == SourceType.DEFAULT;
+        SourceType oldNameSource = fn.getSymbol().getSource();
+        boolean defaultName = oldNameSource == SourceType.DEFAULT;
         // A signature nobody set cannot be restored from text: that would lock it, usually as (void).
-        boolean defaultSignature = fn.getSignatureSource() == SourceType.DEFAULT;
+        SourceType oldSigSource = fn.getSignatureSource();
+        boolean defaultSignature = oldSigSource == SourceType.DEFAULT;
         String newSig = ApiError.reqStr(op, "signature");
         String explicitCc = ApiError.optStr(op, "calling_convention");
+        SourceType sigSource = parseSourceType(ApiError.optStr(op, "source_type"), SourceType.USER_DEFINED);
+        SourceType nameSource = parseSourceType(ApiError.optStr(op, "name_source_type"), SourceType.USER_DEFINED);
 
         if (explicitCc != null) {
             List<String> known = new ArrayList<>(p.getFunctionManager().getCallingConventionNames());
@@ -858,7 +862,7 @@ final class EditService {
         }
         List<Variable> params = new ArrayList<>();
         for (ParameterDefinition pd : def.getArguments()) {
-            params.add(new ParameterImpl(pd.getName(), pd.getDataType(), p, SourceType.USER_DEFINED));
+            params.add(new ParameterImpl(pd.getName(), pd.getDataType(), p, sigSource));
         }
 
         String parsedCc = def.getCallingConventionName();
@@ -874,12 +878,17 @@ final class EditService {
             targetCc = null;
         }
 
-        fn.setReturnType(def.getReturnType(), SourceType.USER_DEFINED);
+        fn.setReturnType(def.getReturnType(), sigSource);
         fn.updateFunction(targetCc, null, params,
-                Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.USER_DEFINED);
+                Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, sigSource);
         fn.setVarArgs(def.hasVarArgs());
+        fn.setSignatureSource(sigSource);
         if (def.getName() != null && !def.getName().isBlank() && !def.getName().equals(fn.getName())) {
-            fn.setName(def.getName(), SourceType.USER_DEFINED);
+            if (nameSource == SourceType.DEFAULT) {
+                fn.setName(null, SourceType.DEFAULT);
+            } else {
+                fn.setName(def.getName(), nameSource);
+            }
         }
         // From here on, these names mean the new parameters, whatever they meant before the batch.
         String fnAddr = fn.getEntryPoint().toString();
@@ -891,9 +900,25 @@ final class EditService {
         inverse.put("op", defaultSignature ? "reset_signature" : "set_signature");
         inverse.put("target", fnAddr);
         inverse.put("calling_convention", oldCc == null ? Function.UNKNOWN_CALLING_CONVENTION_STRING : oldCc);
-        if (!defaultSignature) inverse.put("signature", oldSig);
-        else if (!defaultName) inverse.put("name", oldName);
+        if (!defaultSignature) {
+            inverse.put("signature", oldSig);
+            inverse.put("source_type", oldSigSource.name());
+            inverse.put("name_source_type", oldNameSource.name());
+        } else if (!defaultName) {
+            inverse.put("name", oldName);
+        }
         return inverse;
+    }
+
+    private static SourceType parseSourceType(String raw, SourceType fallback) {
+        if (raw == null || raw.isBlank()) return fallback;
+        return switch (raw) {
+            case "DEFAULT" -> SourceType.DEFAULT;
+            case "ANALYSIS" -> SourceType.ANALYSIS;
+            case "IMPORTED" -> SourceType.IMPORTED;
+            case "USER_DEFINED" -> SourceType.USER_DEFINED;
+            default -> throw new ApiError("INVALID_ARGUMENT", "Unsupported source_type: " + raw, null);
+        };
     }
 
     /** Returns a function to the state where the decompiler infers its signature. */
@@ -902,7 +927,7 @@ final class EditService {
         Map<String, Object> redo = Map.of(
                 "op", "set_signature",
                 "target", fn.getEntryPoint().toString(),
-                "signature", fn.getPrototypeString(false, true),
+                "signature", fn.getPrototypeString(false, false),
                 "calling_convention", fn.getCallingConventionName());
         fn.updateFunction(ApiError.reqStr(op, "calling_convention"), null, List.of(),
                 Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.DEFAULT);

@@ -53,7 +53,7 @@ import java.util.concurrent.Future;
 
 /** Exports a zero-duplication Ghidra pseudocode and metadata snapshot into &lt;work-dir&gt;/code/v&lt;version&gt;/. */
 final class ProgramExporter {
-    private static final int DECOMPILE_TIMEOUT_SEC = 30;
+    private static final int DECOMPILE_TIMEOUT_SEC = ProgramAnalyzer.DECOMPILE_TIMEOUT_SEC;
     private static final int EXPORT_LAYOUT_VERSION = 2;
     private static final Set<String> REQUIRED_FILES = Set.of(
             "manifest.json", "types.h", "functions.jsonl", "callgraph.jsonl", "symbols.json");

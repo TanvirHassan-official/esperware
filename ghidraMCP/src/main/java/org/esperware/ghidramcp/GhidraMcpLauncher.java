@@ -13,6 +13,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.channels.FileChannel;
@@ -22,8 +23,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.Map;
@@ -135,7 +138,8 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
                 Application.initializeApplication(layout, new HeadlessGhidraApplicationConfiguration());
             }
 
-            ProgramWorkspace ws = ProgramWorkspace.open(cfg.binary, cfg.workDir, cfg.cacheDir, cfg.poolSize);
+            ProgramWorkspace ws = ProgramWorkspace.open(
+                    cfg.binary, cfg.workDir, cfg.cacheDir, cfg.poolSize, cfg.assets());
             wsRef.set(ws);
 
             VersionStore store = new VersionStore(cfg.workDir.resolve("history.sqlite"));
@@ -188,7 +192,8 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
             Application.initializeApplication(layout, new HeadlessGhidraApplicationConfiguration());
         }
         Path historyDb = cfg.workDir.resolve("history.sqlite");
-        try (ProgramWorkspace ws = ProgramWorkspace.open(cfg.binary, cfg.workDir, cfg.cacheDir, cfg.poolSize);
+        try (ProgramWorkspace ws = ProgramWorkspace.open(
+                     cfg.binary, cfg.workDir, cfg.cacheDir, cfg.poolSize, cfg.assets());
              VersionStore store = Files.exists(historyDb) ? new VersionStore(historyDb) : null) {
             long version;
             if (store != null) {
@@ -210,6 +215,7 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
                 "binary_name", ws.binaryName(),
                 "binary_sha256", ws.binarySha256(),
                 "ghidra_version", ws.ghidraVersion(),
+                "analysis_version", ws.analysisVersion(),
                 "arch", ws.program().getLanguageID().getIdAsString()));
         store.recover(ws.savedVersion(), ws::saveVersion);
         ws.versionPublished();
@@ -338,7 +344,7 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
         }
     }
 
-    private record Config(
+    record Config(
             Path binary,
             Path workDir,
             Path cacheDir,
@@ -349,7 +355,14 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
             int poolSize,
             String rwToken,
             String roToken,
-            boolean dump) {
+            boolean dump,
+            List<Path> gdtFiles,
+            List<Path> fidbFiles,
+            List<Path> libraryPaths) {
+
+        ProgramAnalyzer.ExternalAssets assets() {
+            return new ProgramAnalyzer.ExternalAssets(gdtFiles, fidbFiles, libraryPaths);
+        }
 
         static Config parse(String[] args) {
             Path binary = null;
@@ -365,6 +378,9 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
             String rwToken = System.getenv("GHIDRA_MCP_RW_TOKEN");
             String roToken = System.getenv("GHIDRA_MCP_RO_TOKEN");
             boolean dump = false;
+            List<Path> gdtFiles = parseEnvPaths(System.getenv("GHIDRA_MCP_GDT"));
+            List<Path> fidbFiles = parseEnvPaths(System.getenv("GHIDRA_MCP_FIDB"));
+            List<Path> libraryPaths = parseEnvPaths(System.getenv("GHIDRA_MCP_LIBRARY_PATH"));
 
             for (int i = 0; i < args.length; i++) {
                 switch (args[i]) {
@@ -380,6 +396,9 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
                     case "--rw-token" -> rwToken = requireArg(args, ++i, "--rw-token");
                     case "--ro-token" -> roToken = requireArg(args, ++i, "--ro-token");
                     case "--dump" -> dump = true;
+                    case "--gdt" -> gdtFiles.add(Path.of(requireArg(args, ++i, "--gdt")));
+                    case "--fidb" -> fidbFiles.add(Path.of(requireArg(args, ++i, "--fidb")));
+                    case "--library-path" -> libraryPaths.add(Path.of(requireArg(args, ++i, "--library-path")));
                     default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
                 }
             }
@@ -409,7 +428,45 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
             if (rwToken != null && rwToken.isBlank() || roToken != null && roToken.isBlank()) {
                 throw new IllegalArgumentException("Configured bearer tokens must be non-empty");
             }
-            return new Config(binary, workDir, cacheDir, host, port, publicUrl, corsOrigin, poolSize, rwToken, roToken, dump);
+            List<Path> normGdt = validateFiles(gdtFiles, "GDT archive");
+            List<Path> normFidb = validateFiles(fidbFiles, "FIDB database");
+            List<Path> normLibs = validateDirectories(libraryPaths, "Library search directory");
+            return new Config(binary, workDir, cacheDir, host, port, publicUrl, corsOrigin, poolSize,
+                    rwToken, roToken, dump, normGdt, normFidb, normLibs);
+        }
+
+        private static List<Path> parseEnvPaths(String raw) {
+            List<Path> out = new ArrayList<>();
+            if (raw == null || raw.isBlank()) return out;
+            for (String part : raw.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                String trimmed = part.strip();
+                if (!trimmed.isEmpty()) out.add(Path.of(trimmed));
+            }
+            return out;
+        }
+
+        private static List<Path> validateFiles(List<Path> raw, String label) {
+            List<Path> out = new ArrayList<>(raw.size());
+            for (Path p : raw) {
+                Path norm = p.toAbsolutePath().normalize();
+                if (!Files.isRegularFile(norm)) {
+                    throw new IllegalArgumentException(label + " not found: " + norm);
+                }
+                out.add(norm);
+            }
+            return List.copyOf(out);
+        }
+
+        private static List<Path> validateDirectories(List<Path> raw, String label) {
+            List<Path> out = new ArrayList<>(raw.size());
+            for (Path p : raw) {
+                Path norm = p.toAbsolutePath().normalize();
+                if (!Files.isDirectory(norm)) {
+                    throw new IllegalArgumentException(label + " not found: " + norm);
+                }
+                out.add(norm);
+            }
+            return List.copyOf(out);
         }
 
         private static String requireArg(String[] args, int idx, String flag) {

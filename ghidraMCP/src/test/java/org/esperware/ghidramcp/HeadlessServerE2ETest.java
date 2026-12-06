@@ -20,6 +20,7 @@ import java.sql.DriverManager;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -114,6 +115,7 @@ class HeadlessServerE2ETest {
 
         JsonObject info = ro.callOk("program_info", Map.of());
         assertEquals(0L, info.get("version").getAsLong());
+        assertEquals("2", info.get("analysis_version").getAsString());
         assertTrue(info.get("function_count").getAsInt() > 2);
 
         JsonObject fnList = ro.callOk("list_functions", Map.of("limit", 100));
@@ -145,6 +147,17 @@ class HeadlessServerE2ETest {
             }
         }
         assertNotNull(transformAddr, "Expected caller for mix");
+        String transformListSig = null;
+        for (JsonElement el : fnList.getAsJsonArray("functions")) {
+            JsonObject f = el.getAsJsonObject();
+            if (transformAddr.equals(f.get("address").getAsString())) {
+                transformListSig = f.get("signature").getAsString();
+                break;
+            }
+        }
+        assertNotNull(transformListSig, "Expected transform in list_functions");
+        assertTrue(transformListSig.contains("param_1") && transformListSig.contains("param_2"),
+                "Expected Decompiler Parameter ID signature on transform: " + transformListSig);
         String endCursor = ApiError.encodeCursor(GSON, Map.of("offset", Integer.MAX_VALUE));
         assertTrue(ro.callOk("get_xrefs", Map.of("target", mixAddr, "cursor", endCursor))
                 .getAsJsonArray("xrefs").isEmpty());
@@ -190,6 +203,8 @@ class HeadlessServerE2ETest {
         JsonObject recoveredMain = ro.callOk("decompile", Map.of("target", mainAddr));
         assertEquals("complete", recoveredMain.get("decompile_status").getAsString(),
                 "Expected Ghidra to recover main from the stripped ELF function metadata");
+        assertTrue(recoveredMain.get("pseudocode").getAsString().contains("NULL"),
+                "Expected DecompileOptions nullToken=true in main pseudocode");
         String originalMainName = recoveredMain.getAsJsonObject("function").get("name").getAsString();
 
         JsonObject mem = ro.callOk("read_memory", Map.of("address", transformAddr, "size", 16, "format", "hex"));
@@ -399,13 +414,36 @@ class HeadlessServerE2ETest {
         assertEquals("REVERT_UNAVAILABLE", incomplete.body().getAsJsonObject("error").get("code").getAsString());
         srv2.shutdownAndAwait();
 
-        // 5. Cache hit on fresh run-2
+        // 5. Cache hit on fresh run-2, then stale cache replacement when assets change
         String sha = srv1.readyJson.get("binary_sha256").getAsString();
         assertTrue(Files.exists(tmpRoot.resolve("cache").resolve(sha).resolve("workspace.gpr")));
         RunningServer srv3 = startServer("run-2-cached", true);
         assertEquals(0L, srv3.readyJson.get("current_version").getAsLong());
         assertEquals(sha, srv3.readyJson.get("binary_sha256").getAsString());
         srv3.shutdownAndAwait();
+
+        Path libsDir = Files.createDirectories(tmpRoot.resolve("libs"));
+        Path staleCache = Files.createDirectories(tmpRoot.resolve("cache-stale"));
+        copyTree(tmpRoot.resolve("cache").resolve(sha), staleCache.resolve(sha));
+        String cacheArg = "local".equalsIgnoreCase(MODE) ? staleCache.toString() : "/data/cache-stale";
+        String libsArg = "local".equalsIgnoreCase(MODE) ? libsDir.toString() : "/data/libs";
+        RunningServer srv4 = startServer("run-3-stale-cache", true,
+                "--cache-dir", cacheArg, "--library-path", libsArg);
+        assertEquals(0L, srv4.readyJson.get("current_version").getAsLong());
+        assertEquals(sha, srv4.readyJson.get("binary_sha256").getAsString());
+        StreamableMcpClient ro4 = new StreamableMcpClient(srv4.baseUrl + "/mcp/ro", "stale-cache-ro");
+        assertEquals("2", ro4.callOk("program_info", Map.of()).get("analysis_version").getAsString());
+        srv4.shutdownAndAwait();
+    }
+
+    private static void copyTree(Path src, Path dst) throws Exception {
+        try (var stream = Files.walk(src)) {
+            for (Path p : stream.sorted(Comparator.naturalOrder()).toList()) {
+                Path target = dst.resolve(src.relativize(p));
+                if (Files.isDirectory(p)) Files.createDirectories(target);
+                else Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
     }
 
     @Test

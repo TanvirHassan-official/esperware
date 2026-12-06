@@ -1,6 +1,7 @@
 package org.esperware.ghidramcp;
 
 import ghidra.app.decompiler.DecompInterface;
+import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.base.project.GhidraProject;
 import ghidra.framework.Application;
@@ -52,6 +53,9 @@ final class ProgramWorkspace implements AutoCloseable {
     private static final String PROJECT_OPTIONS = "Esperware";
     private static final String VERSION_OPTION = "History Version";
     private static final String BINARY_HASH_OPTION = "Binary SHA-256";
+    private static final String ANALYSIS_VERSION_OPTION = "Analysis Version";
+    private static final String ANALYSIS_FINGERPRINT_OPTION = "Analysis Fingerprint";
+    private static final String LEGACY_ANALYSIS_VERSION = "1";
     static final long UNTRACKED_VERSION = -1;
 
     record CachedDecompile(
@@ -73,6 +77,8 @@ final class ProgramWorkspace implements AutoCloseable {
     private final String binaryName;
     private final String binarySha256;
     private final String ghidraVersion;
+    private final String analysisVersion;
+    private final String analysisFingerprint;
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private final ArrayBlockingQueue<DecompInterface> decompPool;
     private final ConcurrentHashMap<String, CachedDecompile> decompileCache = new ConcurrentHashMap<>();
@@ -85,22 +91,39 @@ final class ProgramWorkspace implements AutoCloseable {
             String binaryName,
             String binarySha256,
             String ghidraVersion,
+            String analysisVersion,
+            String analysisFingerprint,
             int poolSize) {
         this.project = project;
         this.program = program;
         this.binaryName = binaryName;
         this.binarySha256 = binarySha256;
         this.ghidraVersion = ghidraVersion;
+        this.analysisVersion = analysisVersion;
+        this.analysisFingerprint = analysisFingerprint;
         int size = Math.max(1, poolSize);
         this.decompPool = new ArrayBlockingQueue<>(size);
+        DecompileOptions decompOpts = ProgramAnalyzer.buildDecompileOptions(program);
         for (int i = 0; i < size; i++) {
             DecompInterface iface = new DecompInterface();
+            iface.setOptions(decompOpts);
             iface.openProgram(program);
             decompPool.add(iface);
         }
     }
 
     static ProgramWorkspace open(Path binaryPath, Path workDir, Path cacheDir, int poolSize) throws Exception {
+        return open(binaryPath, workDir, cacheDir, poolSize, ProgramAnalyzer.ExternalAssets.empty());
+    }
+
+    static ProgramWorkspace open(
+            Path binaryPath,
+            Path workDir,
+            Path cacheDir,
+            int poolSize,
+            ProgramAnalyzer.ExternalAssets assets) throws Exception {
+        ProgramAnalyzer.ExternalAssets effectiveAssets =
+                assets == null ? ProgramAnalyzer.ExternalAssets.empty() : assets;
         Path absWork = workDir.toAbsolutePath().normalize();
         for (Path part : absWork) {
             if (part.getFileName().toString().startsWith(".")) {
@@ -112,10 +135,12 @@ final class ProgramWorkspace implements AutoCloseable {
         Path projDir = absWork.resolve("ghidra-project");
         Path gpr = projDir.resolve("workspace.gpr");
 
-        GhidraProject project;
-        Program program;
-        String binaryName;
+        GhidraProject project = null;
+        Program program = null;
+        String binaryName = null;
         String sha256;
+        String analysisVersion = null;
+        String analysisFingerprint = null;
 
         if (Files.exists(gpr)) {
             project = GhidraProject.openProject(projDir.toString(), "workspace", true);
@@ -124,6 +149,8 @@ final class ProgramWorkspace implements AutoCloseable {
                 sha256 = savedBinaryHash(program);
                 if (binaryPath != null) requireMatchingHash(sha256File(binaryPath), sha256);
                 binaryName = program.getName();
+                analysisVersion = savedAnalysisVersion(program);
+                analysisFingerprint = savedAnalysisFingerprint(program);
             } catch (Exception e) {
                 project.close();
                 throw e;
@@ -138,8 +165,11 @@ final class ProgramWorkspace implements AutoCloseable {
             Path absBin = binaryPath.toAbsolutePath().normalize();
             binaryName = absBin.getFileName().toString();
             sha256 = sha256File(absBin);
+            String expectedFingerprint = effectiveAssets.fingerprint();
             Path cachedProj = cacheDir != null ? cacheDir.toAbsolutePath().normalize().resolve(sha256) : null;
 
+            boolean cacheHit = false;
+            boolean replaceCache = false;
             if (cachedProj != null && Files.exists(cachedProj.resolve("workspace.gpr"))) {
                 copyProjectDir(cachedProj, projDir);
                 project = GhidraProject.openProject(projDir.toString(), "workspace", true);
@@ -150,32 +180,50 @@ final class ProgramWorkspace implements AutoCloseable {
                     project.close();
                     throw e;
                 }
-                binaryName = program.getName();
-            } else {
+                if (expectedFingerprint.equals(savedAnalysisFingerprint(program))) {
+                    cacheHit = true;
+                    binaryName = program.getName();
+                    analysisVersion = savedAnalysisVersion(program);
+                    analysisFingerprint = expectedFingerprint;
+                } else {
+                    project.close();
+                    deleteTreeBestEffort(projDir);
+                    replaceCache = true;
+                }
+            }
+            if (!cacheHit) {
                 Files.createDirectories(projDir);
                 project = GhidraProject.createProject(projDir.toString(), "workspace", false);
-                program = project.importProgram(absBin.toFile());
-                if (program == null) {
-                    project.close();
-                    throw new IOException("Ghidra could not import " + absBin);
-                }
+                program = ProgramAnalyzer.importProgram(project, absBin, binaryName, effectiveAssets);
                 try {
                     validateExecutableHash(program, sha256);
                 } catch (IOException e) {
                     project.close();
                     throw e;
                 }
-                GhidraProject.analyze(program);
+                ProgramAnalyzer.analyze(project, program, effectiveAssets);
+                analysisVersion = ProgramAnalyzer.ANALYSIS_VERSION;
+                analysisFingerprint = expectedFingerprint;
                 program.getOptions(PROJECT_OPTIONS).setString(BINARY_HASH_OPTION, sha256);
-                project.saveAs(program, "/", binaryName, true);
+                program.getOptions(PROJECT_OPTIONS).setString(ANALYSIS_VERSION_OPTION, analysisVersion);
+                program.getOptions(PROJECT_OPTIONS).setString(ANALYSIS_FINGERPRINT_OPTION, analysisFingerprint);
+                project.save(program);
                 if (cachedProj != null) {
-                    populateCache(projDir, cachedProj);
+                    populateCache(projDir, cachedProj, replaceCache);
                 }
             }
         }
 
         String appVer = Application.getApplicationVersion();
-        return new ProgramWorkspace(project, program, binaryName, sha256, appVer == null ? "unknown" : appVer, poolSize);
+        return new ProgramWorkspace(
+                project,
+                program,
+                binaryName,
+                sha256,
+                appVer == null ? "unknown" : appVer,
+                analysisVersion,
+                analysisFingerprint,
+                poolSize);
     }
 
     Program program() {
@@ -192,6 +240,14 @@ final class ProgramWorkspace implements AutoCloseable {
 
     String ghidraVersion() {
         return ghidraVersion;
+    }
+
+    String analysisVersion() {
+        return analysisVersion;
+    }
+
+    String analysisFingerprint() {
+        return analysisFingerprint;
     }
 
     <T> T withReadLock(CheckedWork<T> work) throws Exception {
@@ -540,6 +596,16 @@ final class ProgramWorkspace implements AutoCloseable {
         return recorded.toLowerCase(java.util.Locale.ROOT);
     }
 
+    private static String savedAnalysisVersion(Program program) {
+        String recorded = program.getOptions(PROJECT_OPTIONS).getString(ANALYSIS_VERSION_OPTION, LEGACY_ANALYSIS_VERSION);
+        return (recorded == null || recorded.isBlank()) ? LEGACY_ANALYSIS_VERSION : recorded;
+    }
+
+    private static String savedAnalysisFingerprint(Program program) {
+        String recorded = program.getOptions(PROJECT_OPTIONS).getString(ANALYSIS_FINGERPRINT_OPTION, "");
+        return recorded == null ? "" : recorded;
+    }
+
     private static void validateExecutableHash(Program program, String hash) throws IOException {
         String executableHash = program.getExecutableSHA256();
         if (executableHash != null && executableHash.matches("[0-9a-fA-F]{64}")) {
@@ -563,13 +629,28 @@ final class ProgramWorkspace implements AutoCloseable {
         return HexFormat.of().formatHex(md.digest());
     }
 
-    private static void populateCache(Path projDir, Path cachedProj) {
+    private static void populateCache(Path projDir, Path cachedProj, boolean replaceExisting) {
         try {
-            if (Files.exists(cachedProj)) return;
+            if (!replaceExisting && Files.exists(cachedProj)) return;
             Path cacheParent = cachedProj.getParent();
             if (cacheParent != null) Files.createDirectories(cacheParent);
             Path tmp = cachedProj.resolveSibling(".tmp-" + UUID.randomUUID());
             copyProjectDir(projDir, tmp);
+            if (replaceExisting && Files.exists(cachedProj)) {
+                Path stale = cachedProj.resolveSibling(".stale-" + UUID.randomUUID());
+                try {
+                    Files.move(cachedProj, stale, StandardCopyOption.ATOMIC_MOVE);
+                } catch (Exception ignored) {
+                    try {
+                        Files.move(cachedProj, stale);
+                    } catch (Exception ignored2) {
+                        deleteTreeBestEffort(cachedProj);
+                    }
+                }
+                if (Files.exists(stale)) {
+                    deleteTreeBestEffort(stale);
+                }
+            }
             try {
                 Files.move(tmp, cachedProj, StandardCopyOption.ATOMIC_MOVE);
             } catch (Exception ignored) {
