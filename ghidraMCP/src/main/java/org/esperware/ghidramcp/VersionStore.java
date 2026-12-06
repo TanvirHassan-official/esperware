@@ -15,8 +15,10 @@ import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
@@ -378,6 +380,22 @@ final class VersionStore implements AutoCloseable {
             }
         }
         return result;
+    }
+
+    synchronized Set<String> touchedFunctionAddresses(long fromExclusive, long toInclusive) throws SQLException {
+        Set<String> out = new LinkedHashSet<>();
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT DISTINCT function_address FROM function_diffs "
+                        + "WHERE version > ? AND version <= ? ORDER BY function_address ASC")) {
+            ps.setLong(1, fromExclusive);
+            ps.setLong(2, toInclusive);
+            try (ResultSet r = ps.executeQuery()) {
+                while (r.next()) {
+                    out.add(r.getString("function_address"));
+                }
+            }
+        }
+        return out;
     }
 
     synchronized Map<String, Object> diffRange(long fromVersion, long toVersion, String functionFilter) throws SQLException {

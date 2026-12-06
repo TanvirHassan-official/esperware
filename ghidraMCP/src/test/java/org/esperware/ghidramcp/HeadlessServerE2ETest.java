@@ -40,9 +40,10 @@ import org.junit.jupiter.api.Test;
 class HeadlessServerE2ETest {
     private static final Set<String> READ_TOOLS = Set.of(
             "program_info", "list_functions", "list_symbols", "decompile",
-            "disassemble", "get_xrefs", "read_memory", "search_code", "get_type");
+            "disassemble", "get_xrefs", "read_memory", "search_code", "get_type",
+            "get_cfg", "list_issues", "slice_dataflow", "emulate_snippet");
     private static final Set<String> WRITE_TOOLS = Set.of(
-            "apply_edits", "define_type", "revert", "save_checkpoint");
+            "apply_edits", "define_type", "auto_create_struct", "revert", "save_checkpoint");
 
     private static final Gson GSON = new Gson();
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -409,9 +410,20 @@ class HeadlessServerE2ETest {
                 "Revert should restore the automatically recovered main function");
         JsonObject afterTypes = rw2.callOk("get_type", Map.of("query", "ProbeState", "exact", true));
         assertEquals(0, afterTypes.get("total").getAsInt());
-        var incomplete = rw2.callRaw("revert", Map.of("to_version", 5, "expected_version", 6));
-        assertTrue(incomplete.isError());
-        assertEquals("REVERT_UNAVAILABLE", incomplete.body().getAsJsonObject("error").get("code").getAsString());
+
+        // Commit snapshots make reverting across define_type (and reverting a revert) lossless.
+        JsonObject restoredFromRevert = rw2.callOk("revert", Map.of(
+                "to_version", 5, "expected_version", 6, "reason", "restore v5 via snapshot"));
+        assertEquals(7L, restoredFromRevert.get("version").getAsLong());
+        assertEquals("snapshot", restoredFromRevert.get("revert_mode").getAsString());
+        assertEquals(1, rw2.callOk("get_type", Map.of("query", "ProbeState", "exact", true))
+                .get("total").getAsInt(), "Snapshot revert to v5 should restore ProbeState");
+        JsonObject restoredTransform = rw2.callOk("decompile", Map.of("target", transformAddr));
+        assertEquals("transform_fn", restoredTransform.getAsJsonObject("function").get("name").getAsString());
+        assertTrue(restoredTransform.get("pseudocode").getAsString().contains("mixed_state"));
+        assertTrue(restoredTransform.getAsJsonArray("globals").toString().contains("ProbeState"));
+        assertEquals("recovered_main", rw2.callOk("decompile", Map.of("target", mainAddr))
+                .getAsJsonObject("function").get("name").getAsString());
         srv2.shutdownAndAwait();
 
         // 5. Cache hit on fresh run-2, then stale cache replacement when assets change
@@ -942,6 +954,265 @@ class HeadlessServerE2ETest {
                 "Expected export to recover main from the __libc_start_main callback");
         assertTrue(Files.readString(strippedV1.resolve(mainFile), StandardCharsets.UTF_8).contains("main("));
         server.shutdownAndAwait("exp-rw");
+    }
+
+    @Test
+    void phase2ReadToolsEmulationWriteOpsAutoStructAndSnapshotRevert() throws Exception {
+        RunningServer server = startServer("phase2-tools", true);
+        String base = server.baseUrl;
+        String api = base + "/api/v1";
+        StreamableMcpClient ro = new StreamableMcpClient(base + "/mcp/ro", "phase2-ro");
+        StreamableMcpClient rw = new StreamableMcpClient(base + "/mcp/rw", "phase2-rw");
+
+        JsonObject searchPseudo = ro.callOk("search_code", Map.of("query", "7feb352d", "scope", "pseudocode"));
+        String mixAddr = searchPseudo.getAsJsonArray("matches").get(0).getAsJsonObject().get("address").getAsString();
+        String originalMixName = ro.callOk("decompile", Map.of("target", mixAddr))
+                .getAsJsonObject("function").get("name").getAsString();
+
+        JsonObject mixCallers = ro.callOk("get_xrefs", Map.of("target", mixAddr, "kind", "callers"));
+        String transformAddr = null;
+        for (JsonElement el : mixCallers.getAsJsonArray("xrefs")) {
+            JsonObject x = el.getAsJsonObject();
+            if ("caller".equals(x.get("kind").getAsString())) {
+                transformAddr = x.get("address").getAsString();
+                break;
+            }
+        }
+        assertNotNull(transformAddr, "Expected transform caller of mix");
+
+        String mainAddr = null;
+        for (JsonElement el : ro.callOk("disassemble", Map.of("target", "entry", "max_instructions", 30))
+                .getAsJsonArray("instructions")) {
+            JsonObject ins = el.getAsJsonObject();
+            if ("MOV".equals(ins.get("mnemonic").getAsString())
+                    && ins.get("operands").getAsString().startsWith("RDI,0x")) {
+                mainAddr = ins.get("operands").getAsString().substring("RDI,".length()).trim();
+                break;
+            }
+        }
+        assertNotNull(mainAddr, "Expected main address in entry disassembly");
+
+        // 1. Upgraded decompile: warnings, line_map, high/raw pcode, and isolated simplification_style.
+        JsonObject detailedDec = ro.callOk("decompile", Map.of(
+                "target", transformAddr,
+                "include_warnings", true,
+                "include_line_map", true,
+                "include_pcode", "high"));
+        assertEquals("complete", detailedDec.get("decompile_status").getAsString());
+        assertTrue(detailedDec.has("warnings"));
+        assertTrue(detailedDec.getAsJsonArray("line_map").size() > 0, "Expected non-empty line_map");
+        assertTrue(detailedDec.getAsJsonArray("pcode").size() > 0, "Expected non-empty high pcode");
+
+        JsonObject firstpass = ro.callOk("decompile", Map.of(
+                "target", transformAddr,
+                "include_pcode", "high",
+                "simplification_style", "firstpass"));
+        assertEquals("complete", firstpass.get("decompile_status").getAsString());
+        assertEquals("firstpass", firstpass.get("simplification_style").getAsString());
+        assertTrue(firstpass.getAsJsonArray("pcode").size() > 0, "Expected non-empty firstpass pcode");
+
+        JsonObject rawPcode = ro.callOk("decompile", Map.of("target", mixAddr, "include_pcode", "raw"));
+        assertTrue(rawPcode.getAsJsonArray("pcode").size() > 0, "Expected non-empty raw pcode");
+
+        JsonObject standardDec = ro.callOk("decompile", Map.of("target", transformAddr));
+        assertFalse(standardDec.has("simplification_style"), "firstpass must not leak to default decompile");
+        assertTrue(standardDec.getAsJsonArray("globals").size() > 0);
+        String probeGlobalAddr = standardDec.getAsJsonArray("globals").get(0).getAsJsonObject().get("address").getAsString();
+
+        // 2. get_cfg + stack_frame on MCP and REST.
+        JsonObject cfg = ro.callOk("get_cfg", Map.of("target", transformAddr, "include_instructions", true));
+        assertTrue(cfg.get("block_count").getAsInt() >= 1, "Expected >=1 CFG block in transform");
+        assertFalse(cfg.getAsJsonObject("function").get("is_noreturn").getAsBoolean());
+        assertFalse(cfg.getAsJsonObject("function").get("is_inline").getAsBoolean());
+        assertTrue(cfg.getAsJsonObject("stack_frame").has("frame_size"));
+        assertEquals(cfg.get("block_count").getAsInt(),
+                getJson(api + "/cfg?target=" + URLEncoder.encode(transformAddr, StandardCharsets.UTF_8))
+                        .get("block_count").getAsInt());
+
+        JsonObject mainCfg = ro.callOk("get_cfg", Map.of("target", mainAddr));
+        assertTrue(mainCfg.get("block_count").getAsInt() >= 2, "Expected >=2 CFG blocks in main (if branch)");
+
+        // 3. list_issues on MCP and REST.
+        JsonObject issues = ro.callOk("list_issues", Map.of("kind", "all", "limit", 50));
+        assertTrue(issues.get("ok").getAsBoolean());
+        assertTrue(issues.get("decompile_scanned_functions").getAsInt() > 0);
+        assertTrue(getJson(api + "/issues?kind=all").get("ok").getAsBoolean());
+
+        // 4. slice_dataflow on MCP and REST.
+        String transformCallsite = null;
+        for (JsonElement el : ro.callOk("disassemble", Map.of("target", transformAddr, "max_instructions", 200))
+                .getAsJsonArray("instructions")) {
+            JsonObject ins = el.getAsJsonObject();
+            if ("CALL".equals(ins.get("mnemonic").getAsString())
+                    && ins.get("operands").getAsString().contains(mixAddr)) {
+                transformCallsite = ins.get("address").getAsString();
+                break;
+            }
+        }
+        assertNotNull(transformCallsite, "Expected CALL to mix inside transform");
+
+        String sliceVar = null;
+        for (JsonElement el : standardDec.getAsJsonArray("variables")) {
+            JsonObject v = el.getAsJsonObject();
+            if ("local".equals(v.get("kind").getAsString())) {
+                sliceVar = v.get("name").getAsString();
+                break;
+            }
+        }
+        assertNotNull(sliceVar);
+        JsonObject slice = ro.callOk("slice_dataflow", Map.of(
+                "target", transformAddr, "direction", "backward", "var_name", sliceVar, "max_ops", 100));
+        assertTrue(slice.getAsJsonArray("ops").size() > 0, "Expected non-empty backward slice");
+        assertTrue(slice.getAsJsonArray("addresses").size() > 0);
+        JsonObject restSlice = getJson(api + "/slice?target="
+                + URLEncoder.encode(transformAddr, StandardCharsets.UTF_8)
+                + "&direction=backward&address="
+                + URLEncoder.encode(transformCallsite, StandardCharsets.UTF_8));
+        assertTrue(restSlice.getAsJsonArray("ops").size() > 0);
+
+        // 5. emulate_snippet on mix(0x12345678, 0x9abcdef0) and verify exact return value in RAX.
+        JsonObject emu = ro.callOk("emulate_snippet", Map.of(
+                "start_address", mixAddr,
+                "max_steps", 500,
+                "registers", Map.of("RDI", "0x12345678", "RSI", "0x9abcdef0")));
+        assertEquals("returned", emu.get("stop_reason").getAsString(), emu.toString());
+        int steps = emu.get("steps_executed").getAsInt();
+        assertTrue(steps > 0 && steps < 500, "Unexpected step count: " + steps);
+        String raxHex = emu.getAsJsonObject("registers").get("RAX").getAsString();
+        long actualRax32 = Long.parseUnsignedLong(raxHex.substring(2), 16) & 0xffffffffL;
+        int v = 0x12345678;
+        int s = 0x9abcdef0;
+        v ^= s + 0x9e3779b9 + (v << 6) + (v >>> 2);
+        v = (v ^ (v >>> 16)) * 0x7feb352d;
+        long expectedMix32 = Integer.toUnsignedLong(v ^ (v >>> 15));
+        assertEquals(expectedMix32, actualRax32, "Emulated mix() RAX mismatch");
+
+        // 6. define_type replace=true + snapshot revert.
+        JsonObject dyn1 = rw.callOk("define_type", Map.of(
+                "expected_version", 0,
+                "c_declaration", "struct DynRec { int a; };"));
+        assertEquals(4, dyn1.getAsJsonArray("defined_types").get(0).getAsJsonObject().get("size").getAsInt());
+
+        JsonObject dyn2 = rw.callOk("define_type", Map.of(
+                "expected_version", 1,
+                "replace", true,
+                "c_declaration", "struct DynRec { int a; int b; int c; };"));
+        assertTrue(dyn2.get("replaced").getAsBoolean());
+        assertEquals(12, dyn2.getAsJsonArray("defined_types").get(0).getAsJsonObject().get("size").getAsInt());
+
+        rw.callOk("revert", Map.of("to_version", 1, "expected_version", 2));
+        assertEquals(4, ro.callOk("get_type", Map.of("query", "DynRec", "exact", true))
+                .getAsJsonArray("types").get(0).getAsJsonObject().get("size").getAsInt());
+
+        // 7. New apply_edits ops + scoped per-commit re-analysis.
+        String scalarAddr = null;
+        int scalarOpIdx = -1;
+        for (JsonElement el : ro.callOk("disassemble", Map.of("target", mixAddr, "max_instructions", 200))
+                .getAsJsonArray("instructions")) {
+            JsonObject ins = el.getAsJsonObject();
+            String operands = ins.get("operands").getAsString();
+            if (operands.contains("0x7feb352d")) {
+                scalarAddr = ins.get("address").getAsString();
+                String[] parts = operands.split(",");
+                scalarOpIdx = parts.length - 1;
+                break;
+            }
+        }
+        assertNotNull(scalarAddr, "Expected instruction with 0x7feb352d immediate in mix");
+
+        JsonObject cosmeticCommit = rw.callOk("apply_edits", Map.of(
+                "expected_version", 3,
+                "reason", "cosmetic comment and equate",
+                "edits", List.of(
+                        Map.of("op", "set_comment", "target", mixAddr, "comment_type", "function", "text", "Murmurish mix"),
+                        Map.of("op", "set_equate", "address", scalarAddr, "operand_index", scalarOpIdx, "name", "MIX_PRIME"))));
+        assertEquals(4L, cosmeticCommit.get("version").getAsLong());
+        assertEquals(0, cosmeticCommit.getAsJsonArray("reanalysis_passes").size(),
+                "Pure cosmetic commit must skip analyzer re-runs");
+        assertTrue(ro.callOk("disassemble", Map.of("target", scalarAddr, "max_instructions", 1))
+                .getAsJsonArray("instructions").toString().contains("MIX_PRIME"));
+
+        JsonObject semanticCommit = rw.callOk("apply_edits", Map.of(
+                "expected_version", 4,
+                "reason", "custom ABI, flags, callsite override, and xref",
+                "edits", List.of(
+                        Map.of("op", "set_function_flags", "target", mixAddr, "inline", true),
+                        Map.of("op", "set_custom_signature", "target", mixAddr,
+                                "return_type", "unsigned int", "return_storage", "EAX",
+                                "name", "mix_custom",
+                                "params", List.of(
+                                        Map.of("name", "val", "type", "unsigned int", "storage", "EDI"),
+                                        Map.of("name", "salt", "type", "unsigned int", "storage", "ESI"))),
+                        Map.of("op", "override_callsite", "callsite", transformCallsite,
+                                "function", transformAddr,
+                                "signature", "unsigned int mix_override(unsigned int v, unsigned int s)"),
+                        Map.of("op", "manage_xref", "action", "add", "from", transformAddr,
+                                "to", mainAddr, "ref_type", "DATA", "operand_index", 0))));
+        assertEquals(5L, semanticCommit.get("version").getAsLong());
+        assertTrue(semanticCommit.getAsJsonArray("reanalysis_passes").size() > 0,
+                "Semantic commit should run scoped per-commit re-analysis");
+
+        JsonObject mixCfg = ro.callOk("get_cfg", Map.of("target", "mix_custom"));
+        assertTrue(mixCfg.getAsJsonObject("function").get("is_inline").getAsBoolean());
+        assertTrue(mixCfg.getAsJsonObject("function").get("custom_storage").getAsBoolean());
+        String mainHexSuffix = mainAddr.replaceFirst("^0[xX]", "");
+        assertTrue(ro.callOk("get_xrefs", Map.of("target", transformAddr, "kind", "from"))
+                .getAsJsonArray("xrefs").toString().contains(mainHexSuffix));
+
+        JsonObject arrayCommit = rw.callOk("apply_edits", Map.of(
+                "expected_version", 5,
+                "reason", "create u32 array at global state",
+                "edits", List.of(Map.of(
+                        "op", "fix_code_unit", "action", "create_array",
+                        "target", probeGlobalAddr, "element_type", "unsigned int", "count", 2, "allow_resize", true))));
+        assertEquals(6L, arrayCommit.get("version").getAsLong());
+
+        // 8. auto_create_struct on main's pointer parameter + full snapshot rollback & revert-of-revert.
+        String mainPtrVar = null;
+        for (JsonElement el : ro.callOk("decompile", Map.of("target", mainAddr)).getAsJsonArray("variables")) {
+            JsonObject var = el.getAsJsonObject();
+            if ("parameter".equals(var.get("kind").getAsString())) {
+                String storage = var.has("storage") ? var.get("storage").getAsString() : "";
+                String vname = var.get("name").getAsString();
+                if (storage.contains("RSI") || "param_2".equals(vname)) {
+                    mainPtrVar = vname;
+                    break;
+                }
+            }
+        }
+        assertNotNull(mainPtrVar, "Expected pointer parameter in main");
+        JsonObject autoStruct = rw.callOk("auto_create_struct", Map.of(
+                "expected_version", 6,
+                "function", mainAddr,
+                "var_name", mainPtrVar,
+                "struct_name", "ArgvRecovered",
+                "category", "/recovered",
+                "reason", "recover struct from main argv access"));
+        long latestVersion = autoStruct.get("version").getAsLong();
+        assertEquals("ArgvRecovered", autoStruct.getAsJsonObject("struct").get("name").getAsString());
+        assertTrue(ro.callOk("get_type", Map.of("query", "ArgvRecovered", "exact", true))
+                .get("total").getAsInt() == 1);
+
+        // Lossless snapshot revert back to v0, then revert back to latestVersion!
+        rw.callOk("revert", Map.of("to_version", 0, "expected_version", latestVersion));
+        assertEquals(originalMixName, ro.callOk("decompile", Map.of("target", mixAddr))
+                .getAsJsonObject("function").get("name").getAsString());
+        assertFalse(ro.callOk("get_cfg", Map.of("target", mixAddr)).getAsJsonObject("function").get("is_inline").getAsBoolean());
+        assertFalse(ro.callOk("get_cfg", Map.of("target", mixAddr)).getAsJsonObject("function").get("custom_storage").getAsBoolean());
+        assertEquals(0, ro.callOk("get_type", Map.of("query", "DynRec", "exact", true)).get("total").getAsInt());
+        assertEquals(0, ro.callOk("get_type", Map.of("query", "ArgvRecovered", "exact", true)).get("total").getAsInt());
+        assertFalse(ro.callOk("disassemble", Map.of("target", scalarAddr, "max_instructions", 1))
+                .getAsJsonArray("instructions").toString().contains("MIX_PRIME"));
+
+        rw.callOk("revert", Map.of("to_version", latestVersion, "expected_version", latestVersion + 1));
+        assertEquals("mix_custom", ro.callOk("decompile", Map.of("target", mixAddr))
+                .getAsJsonObject("function").get("name").getAsString());
+        assertEquals(1, ro.callOk("get_type", Map.of("query", "DynRec", "exact", true)).get("total").getAsInt());
+        assertEquals(1, ro.callOk("get_type", Map.of("query", "ArgvRecovered", "exact", true)).get("total").getAsInt());
+        assertTrue(ro.callOk("disassemble", Map.of("target", scalarAddr, "max_instructions", 1))
+                .getAsJsonArray("instructions").toString().contains("MIX_PRIME"));
+
+        server.shutdownAndAwait();
     }
 
     private static RunningServer startServer(String runName, boolean withBinary, String... options) throws Exception {

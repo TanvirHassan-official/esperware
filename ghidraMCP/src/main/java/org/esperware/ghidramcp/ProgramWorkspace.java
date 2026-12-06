@@ -1,5 +1,6 @@
 package org.esperware.ghidramcp;
 
+import ghidra.app.decompiler.ClangTokenGroup;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
@@ -67,18 +68,77 @@ final class ProgramWorkspace implements AutoCloseable {
 
     record LiveDecompile(String status, String code, String error, HighFunction highFunction) {}
 
+    record DetailedDecompile(
+            String status,
+            String code,
+            String error,
+            HighFunction highFunction,
+            ClangTokenGroup markup,
+            List<Map<String, Object>> variables,
+            List<Map<String, Object>> globals) {}
+
+    static final class RestoreGuard {
+        private final ProgramWorkspace ws;
+        private final Path backupDir;
+        private boolean finalized;
+
+        RestoreGuard(ProgramWorkspace ws, Path backupDir) {
+            this.ws = ws;
+            this.backupDir = backupDir;
+        }
+
+        void commitCleanup() {
+            if (finalized) return;
+            finalized = true;
+            deleteTreeBestEffort(backupDir);
+        }
+
+        void rollbackRestore() {
+            if (finalized) return;
+            finalized = true;
+            try {
+                ws.closeDecompPool();
+                ws.decompileCache.clear();
+                if (ws.project != null) {
+                    ws.project.close();
+                }
+                Path failed = ws.workDir.resolve("failed-restore-" + UUID.randomUUID());
+                if (Files.exists(ws.projDir)) {
+                    moveDir(ws.projDir, failed);
+                }
+                moveDir(backupDir, ws.projDir);
+                GhidraProject origProj = GhidraProject.openProject(ws.projDir.toString(), "workspace", true);
+                Program origProg = openSoleProgram(origProj);
+                ws.project = origProj;
+                ws.program = origProg;
+                ws.invalidateCache();
+                ws.initDecompPool();
+                if (Files.exists(failed)) {
+                    deleteTreeBestEffort(failed);
+                }
+            } catch (Exception ex) {
+                ws.recoveryRequired = true;
+                Msg.error(ws, "Failed to roll back snapshot restore: " + ex.getMessage(), ex);
+            }
+        }
+    }
+
     @FunctionalInterface
     interface CheckedWork<T> {
         T run() throws Exception;
     }
 
-    private final GhidraProject project;
-    private final Program program;
+    private GhidraProject project;
+    private Program program;
     private final String binaryName;
     private final String binarySha256;
     private final String ghidraVersion;
     private final String analysisVersion;
     private final String analysisFingerprint;
+    private final int poolSize;
+    private final Path workDir;
+    private final Path projDir;
+    private final Path snapshotsDir;
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private final ArrayBlockingQueue<DecompInterface> decompPool;
     private final ConcurrentHashMap<String, CachedDecompile> decompileCache = new ConcurrentHashMap<>();
@@ -93,7 +153,9 @@ final class ProgramWorkspace implements AutoCloseable {
             String ghidraVersion,
             String analysisVersion,
             String analysisFingerprint,
-            int poolSize) {
+            int poolSize,
+            Path workDir,
+            Path projDir) {
         this.project = project;
         this.program = program;
         this.binaryName = binaryName;
@@ -101,14 +163,34 @@ final class ProgramWorkspace implements AutoCloseable {
         this.ghidraVersion = ghidraVersion;
         this.analysisVersion = analysisVersion;
         this.analysisFingerprint = analysisFingerprint;
-        int size = Math.max(1, poolSize);
-        this.decompPool = new ArrayBlockingQueue<>(size);
+        this.poolSize = Math.max(1, poolSize);
+        this.workDir = workDir;
+        this.projDir = projDir;
+        this.snapshotsDir = workDir.resolve("snapshots");
+        this.decompPool = new ArrayBlockingQueue<>(this.poolSize);
+        initDecompPool();
+    }
+
+    private void initDecompPool() {
         DecompileOptions decompOpts = ProgramAnalyzer.buildDecompileOptions(program);
-        for (int i = 0; i < size; i++) {
+        for (int i = 0; i < poolSize; i++) {
             DecompInterface iface = new DecompInterface();
             iface.setOptions(decompOpts);
             iface.openProgram(program);
             decompPool.add(iface);
+        }
+    }
+
+    private void closeDecompPool() {
+        List<DecompInterface> drained = new ArrayList<>();
+        decompPool.drainTo(drained);
+        for (DecompInterface iface : drained) {
+            try {
+                iface.closeProgram();
+                iface.dispose();
+            } catch (Exception e) {
+                Msg.warn(this, "Decompiler close error: " + e.getMessage());
+            }
         }
     }
 
@@ -223,7 +305,9 @@ final class ProgramWorkspace implements AutoCloseable {
                 appVer == null ? "unknown" : appVer,
                 analysisVersion,
                 analysisFingerprint,
-                poolSize);
+                poolSize,
+                absWork,
+                projDir);
     }
 
     Program program() {
@@ -311,14 +395,105 @@ final class ProgramWorkspace implements AutoCloseable {
         program.getOptions(PROJECT_OPTIONS).setString(BINARY_HASH_OPTION, binarySha256);
         program.getOptions(PROJECT_OPTIONS).setLong(VERSION_OPTION, version);
         project.save(program);
+        snapshotVersion(version);
     }
 
     void versionPublished() {
         savingVersion = false;
     }
 
+    boolean isSavingVersion() {
+        return savingVersion;
+    }
+
     boolean recoveryRequired() {
         return recoveryRequired;
+    }
+
+    void markRecoveryRequired() {
+        recoveryRequired = true;
+    }
+
+    Path snapshotDir(long version) {
+        return snapshotsDir.resolve("v" + version);
+    }
+
+    boolean hasSnapshot(long version) {
+        return Files.exists(snapshotDir(version).resolve("workspace.gpr"));
+    }
+
+    void ensureSnapshot(long version) throws IOException {
+        if (!hasSnapshot(version)) {
+            snapshotVersion(version);
+        }
+    }
+
+    void snapshotVersion(long version) throws IOException {
+        Files.createDirectories(snapshotsDir);
+        Path target = snapshotDir(version);
+        Path tmp = snapshotsDir.resolve("tmp-v" + version + "-" + UUID.randomUUID());
+        try {
+            copyProjectDir(projDir, tmp);
+            replaceDirectory(tmp, target);
+        } catch (IOException | RuntimeException ex) {
+            deleteTreeBestEffort(tmp);
+            throw ex;
+        }
+    }
+
+    RestoreGuard restoreSnapshot(long targetVersion) throws IOException {
+        if (!hasSnapshot(targetVersion)) {
+            throw new ApiError("REVERT_UNAVAILABLE", "No snapshot available for version " + targetVersion, null);
+        }
+        Path staging = workDir.resolve("restore-tmp-" + UUID.randomUUID());
+        Path backup = workDir.resolve("prev-tmp-" + UUID.randomUUID());
+        try {
+            copyProjectDir(snapshotDir(targetVersion), staging);
+        } catch (IOException | RuntimeException ex) {
+            deleteTreeBestEffort(staging);
+            throw ex;
+        }
+        boolean swapped = false;
+        GhidraProject reopened = null;
+        try {
+            closeDecompPool();
+            decompileCache.clear();
+            project.close();
+            moveDir(projDir, backup);
+            moveDir(staging, projDir);
+            swapped = true;
+            reopened = GhidraProject.openProject(projDir.toString(), "workspace", true);
+            Program reopenedProg = openSoleProgram(reopened);
+            this.project = reopened;
+            this.program = reopenedProg;
+            initDecompPool();
+            return new RestoreGuard(this, backup);
+        } catch (Exception ex) {
+            if (reopened != null && reopened != this.project) {
+                try {
+                    reopened.close();
+                } catch (Exception suppressed) {
+                    ex.addSuppressed(suppressed);
+                }
+            }
+            deleteTreeBestEffort(staging);
+            if (swapped) {
+                RestoreGuard guard = new RestoreGuard(this, backup);
+                guard.rollbackRestore();
+            } else {
+                try {
+                    this.project = GhidraProject.openProject(projDir.toString(), "workspace", true);
+                    this.program = openSoleProgram(this.project);
+                    initDecompPool();
+                } catch (Exception recoverEx) {
+                    recoveryRequired = true;
+                    ex.addSuppressed(recoverEx);
+                }
+            }
+            if (ex instanceof IOException ioe) throw ioe;
+            if (ex instanceof RuntimeException re) throw re;
+            throw new IOException("Failed to restore snapshot v" + targetVersion, ex);
+        }
     }
 
     private void requireUsable() {
@@ -439,6 +614,69 @@ final class ProgramWorkspace implements AutoCloseable {
         return decompileUsing(decompPool.take(), fn, timeoutSeconds, TaskMonitor.DUMMY);
     }
 
+    DetailedDecompile decompileDetailed(Function fn, int timeoutSeconds, String simplificationStyle)
+            throws InterruptedException {
+        boolean customStyle = simplificationStyle != null && !"decompile".equals(simplificationStyle);
+        DecompInterface iface = decompPool.take();
+        boolean resetFailed = false;
+        try {
+            if (customStyle && !iface.setSimplificationStyle(simplificationStyle)) {
+                throw new ApiError("INVALID_ARGUMENT",
+                        "Unsupported simplification_style: " + simplificationStyle, null);
+            }
+            DecompileResults res = iface.decompileFunction(fn, timeoutSeconds, TaskMonitor.DUMMY);
+            if (res == null) {
+                return new DetailedDecompile("failed", "", "Decompiler returned no result",
+                        null, null, List.of(), extractReferencedGlobals(fn));
+            }
+            if (res.isTimedOut()) {
+                return new DetailedDecompile("timed_out", "", res.getErrorMessage(),
+                        null, null, List.of(), extractReferencedGlobals(fn));
+            }
+            if (!res.decompileCompleted() || (!customStyle && res.getDecompiledFunction() == null)) {
+                return new DetailedDecompile("failed", "", res.getErrorMessage(),
+                        res.getHighFunction(), res.getCCodeMarkup(), List.of(), extractReferencedGlobals(fn));
+            }
+            HighFunction hf = res.getHighFunction();
+            List<Map<String, Object>> vars = extractVariables(fn, hf);
+            List<Map<String, Object>> globals = extractReferencedGlobals(fn);
+            String cCode = res.getDecompiledFunction() != null ? res.getDecompiledFunction().getC() : "";
+            return new DetailedDecompile(
+                    "complete",
+                    cCode,
+                    null,
+                    hf,
+                    res.getCCodeMarkup(),
+                    vars,
+                    globals);
+        } finally {
+            if (customStyle) {
+                try {
+                    if (!iface.setSimplificationStyle("decompile")) {
+                        resetFailed = true;
+                    }
+                    iface.flushCache();
+                } catch (Exception e) {
+                    resetFailed = true;
+                    Msg.warn(this, "Failed to reset decompiler simplification style: " + e.getMessage());
+                }
+            }
+            if (resetFailed) {
+                try {
+                    iface.closeProgram();
+                    iface.dispose();
+                } catch (Exception ignored) {
+                }
+                DecompInterface fresh = new DecompInterface();
+                fresh.setOptions(ProgramAnalyzer.buildDecompileOptions(program));
+                fresh.openProgram(program);
+                decompPool.add(fresh);
+            } else {
+                decompPool.add(iface);
+            }
+        }
+    }
+
     private LiveDecompile decompileUsing(DecompInterface iface, Function fn, int timeoutSeconds, TaskMonitor monitor) {
         try {
             DecompileResults res = iface.decompileFunction(fn, timeoutSeconds, monitor);
@@ -555,16 +793,7 @@ final class ProgramWorkspace implements AutoCloseable {
         rwLock.writeLock().lock();
         try {
             decompileCache.clear();
-            List<DecompInterface> drained = new ArrayList<>();
-            decompPool.drainTo(drained);
-            for (DecompInterface iface : drained) {
-                try {
-                    iface.closeProgram();
-                    iface.dispose();
-                } catch (Exception e) {
-                    Msg.warn(this, "Decompiler close error: " + e.getMessage());
-                }
-            }
+            closeDecompPool();
             try {
                 project.close();
             } catch (Exception e) {
@@ -666,6 +895,37 @@ final class ProgramWorkspace implements AutoCloseable {
             }
         } catch (Exception e) {
             Msg.warn(ProgramWorkspace.class, "Could not populate analysis cache: " + e.getMessage());
+        }
+    }
+
+    private static void replaceDirectory(Path src, Path target) throws IOException {
+        Path stale = null;
+        if (Files.exists(target)) {
+            stale = target.resolveSibling("stale-" + target.getFileName() + "-" + UUID.randomUUID());
+            moveDir(target, stale);
+        }
+        try {
+            moveDir(src, target);
+        } catch (IOException | RuntimeException ex) {
+            if (stale != null && !Files.exists(target) && Files.exists(stale)) {
+                try {
+                    moveDir(stale, target);
+                } catch (IOException suppressed) {
+                    ex.addSuppressed(suppressed);
+                }
+            }
+            throw ex;
+        }
+        if (stale != null && Files.exists(stale)) {
+            deleteTreeBestEffort(stale);
+        }
+    }
+
+    private static void moveDir(Path src, Path dst) throws IOException {
+        try {
+            Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException ignored) {
+            Files.move(src, dst);
         }
     }
 

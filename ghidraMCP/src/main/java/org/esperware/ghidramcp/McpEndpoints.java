@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 
-/** Builds /mcp/rw (13 tools) and /mcp/ro (9 read-only tools) Streamable HTTP endpoints. */
+/** Builds /mcp/rw (18 tools) and /mcp/ro (13 read-only tools) Streamable HTTP endpoints. */
 final class McpEndpoints implements AutoCloseable {
     private static final String SERVER_NAME = "ghidraMCP";
     private static final String SERVER_VERSION = "0.2.0";
@@ -63,7 +63,7 @@ final class McpEndpoints implements AutoCloseable {
             InspectService inspect,
             EditService edit) {
         String instructions = mode == ApiError.AccessMode.READ_WRITE
-                ? "Read-write Ghidra session for a single binary. Read current version with program_info or decompile; pass expected_version to apply_edits, define_type, or revert."
+                ? "Read-write Ghidra session for a single binary. Read current version with program_info or decompile; pass expected_version to apply_edits, define_type, auto_create_struct, or revert. Semantic mutations trigger automatic per-commit re-analysis and save full revertible project snapshots."
                 : "Read-only Ghidra session for a single binary. Write operations are disabled on this endpoint.";
         List<SyncToolSpecification> specs = buildToolDefs(mode, inspect, edit).stream()
                 .map(d -> SyncToolSpecification.builder().tool(d.tool()).callHandler(d.handler()).build())
@@ -128,11 +128,8 @@ final class McpEndpoints implements AutoCloseable {
                 readAnn, gson, (ex, args) -> inspect.listSymbols(args)));
 
         defs.add(def("decompile",
-                "Decompile one function to C pseudocode plus local/parameter variables (including decompiler HighSymbols) and referenced globals.",
-                schema(List.of("target"), Map.of(
-                        "target", strProp("Function entry address (e.g. '0x40116d' or '0040116d') or exact function name."),
-                        "include_vars", boolProp("Include local variables, parameters, and referenced globals (default true)."),
-                        "offset", intProp("Character offset into pseudocode for large functions (default 0)."))),
+                "Decompile one function to C pseudocode plus local/parameter variables (including decompiler HighSymbols), referenced globals, optional warnings, line-to-address map, P-code IR, or alternate simplification style.",
+                schema(List.of("target"), decompileProps()),
                 readAnn, gson, (ex, args) -> inspect.decompile(args)));
 
         defs.add(def("disassemble",
@@ -179,9 +176,41 @@ final class McpEndpoints implements AutoCloseable {
                         "limit", intProp("Page size (1..50, default 20)."))),
                 readAnn, gson, (ex, args) -> inspect.getType(args)));
 
+        defs.add(def("get_cfg",
+                "Return the basic-block control-flow graph (blocks, edges, flow types), function flags, and stack frame layout.",
+                schema(List.of("target"), Map.of(
+                        "target", strProp("Function name or entry/interior address."),
+                        "include_instructions", boolProp("Include disassembled instructions inside each block (default false)."))),
+                readAnn, gson, (ex, args) -> inspect.getCfg(args)));
+
+        defs.add(def("list_issues",
+                "List Ghidra analysis bookmarks and decompile warnings/failures (unresolved stack vars, jumptables, empty bodies) in paginated form.",
+                schema(List.of(), Map.of(
+                        "kind", enumProp("Issue source filter: bookmarks, decompile, or all (default all).",
+                                "bookmarks", "decompile", "all"),
+                        "category", strProp("Optional case-insensitive category or warning substring filter."),
+                        "cursor", strProp("Pagination cursor from a previous list_issues call."),
+                        "limit", intProp("Page size (1..200, default 50)."))),
+                readAnn, gson, (ex, args) -> inspect.listIssues(args)));
+
+        defs.add(def("slice_dataflow",
+                "Compute a backward or forward High P-code dataflow slice within one function from a variable name and/or instruction address.",
+                schema(List.of("target", "direction"), Map.of(
+                        "target", strProp("Function name or entry/interior address."),
+                        "direction", enumProp("Slice direction along SSA dataflow: backward or forward.", "backward", "forward"),
+                        "var_name", strProp("Optional HighSymbol / variable name in target function."),
+                        "address", strProp("Optional instruction address inside target function."),
+                        "max_ops", intProp("Maximum P-code ops to return (1..500, default 100)."))),
+                readAnn, gson, (ex, args) -> inspect.sliceDataflow(args)));
+
+        defs.add(def("emulate_snippet",
+                "Execute bounded read-only P-code emulation over a function or code snippet via Ghidra EmulatorHelper without mutating the program.",
+                schema(List.of("start_address"), emulateProps()),
+                readAnn, gson, (ex, args) -> inspect.emulateSnippet(args)));
+
         if (mode == ApiError.AccessMode.READ_WRITE) {
             defs.add(def("apply_edits",
-                    "Apply 1..50 atomic edits in one transaction, record a new version, redecompile touched functions once, and return unified diffs. "
+                    "Apply 1..50 atomic edits in one transaction, automatically run scoped per-commit Ghidra re-analysis, save a revertible snapshot and new version, and return unified diffs (including propagated callers). "
                             + "var_name is the name decompile showed before this batch, or a name this batch assigned. "
                             + "One failed edit rolls back all of them; the error gives its 0-based edit_index. "
                             + "Function-pointer types need a typedef from define_type first.",
@@ -200,21 +229,40 @@ final class McpEndpoints implements AutoCloseable {
                                             + "rename_global{op,target,new_name,function?}, "
                                             + "set_global_type{op,target,type,allow_resize?,function?}, "
                                             + "set_signature{op,target,signature,calling_convention?}, "
+                                            + "set_custom_signature{op,target,return_type,return_storage,params?,calling_convention?,varargs?,name?}, "
+                                            + "override_callsite{op,callsite,signature,function?}, "
+                                            + "set_function_flags{op,target,no_return?,inline?,call_fixup?,thunk_target?}, "
+                                            + "manage_xref{op,action(add|remove),from,to,ref_type?,operand_index?}, "
+                                            + "set_equate{op,address,operand_index,name,value?}, "
+                                            + "set_union_field{op,function,address,union_type,field,slot?}, "
+                                            + "fix_code_unit{op,action(disassemble|clear|create_array|set_function_body),target,...}, "
                                             + "set_comment{op,target,comment_type?(function|plate|pre|eol|var),var_name?,text}.",
                                     "items", Map.of("type", "object")))),
                     writeAnn, gson, (ex, args) -> edit.applyEdits(mode, actorName(ex), args)));
 
             defs.add(def("define_type",
-                    "Parse a C struct/union/enum/typedef declaration into the program data type manager and record a new version.",
+                    "Parse a C struct/union/enum/typedef declaration into the program data type manager (optionally replacing existing types and re-analyzing users) and record a new version.",
                     schema(List.of("c_declaration", "expected_version"), Map.of(
                             "c_declaration", strProp("Valid C type declaration(s), e.g. 'typedef struct { uint32_t a; uint32_t b; } State;'."),
                             "category", strProp("Target Ghidra DataType category path (default '/mcp')."),
+                            "replace", boolProp("Overwrite existing types with matching paths using REPLACE_HANDLER and re-analyze referencing functions (default false)."),
                             "expected_version", intProp("Optimistic lock version expected before defining this type."),
                             "reason", strProp("Short explanation recorded in version history."))),
                     writeAnn, gson, (ex, args) -> edit.defineType(mode, actorName(ex), args)));
 
+            defs.add(def("auto_create_struct",
+                    "Recover a struct layout from pointer dereferences of a function variable/parameter via Ghidra FillOutStructureHelper, apply struct*, re-analyze, and record a new version.",
+                    schema(List.of("expected_version", "function", "var_name"), Map.of(
+                            "expected_version", intProp("Optimistic lock version expected before recovering this struct."),
+                            "function", strProp("Function name or entry/interior address containing the variable."),
+                            "var_name", strProp("Pointer variable or parameter name whose dereferences define struct fields."),
+                            "struct_name", strProp("Optional explicit struct name (otherwise Ghidra auto-generates a unique name)."),
+                            "category", strProp("Target Ghidra DataType category path (default '/mcp')."),
+                            "reason", strProp("Short explanation recorded in version history."))),
+                    writeAnn, gson, (ex, args) -> edit.autoCreateStruct(mode, actorName(ex), args)));
+
             defs.add(def("revert",
-                    "Revert committed changes back to an earlier version using stored inverse operations, creating a new linear revert version.",
+                    "Revert committed changes cleanly to an earlier version using saved commit project snapshots (or stored inverse operations for legacy workspaces), creating a new linear revert version.",
                     schema(List.of("to_version", "expected_version"), Map.of(
                             "to_version", intProp("Target version >= 0 and < current version to revert back to."),
                             "expected_version", intProp("Current version expected before applying this revert."),
@@ -306,6 +354,46 @@ final class McpEndpoints implements AutoCloseable {
 
     private static Map<String, Object> boolProp(String description) {
         return Map.of("type", "boolean", "description", description);
+    }
+
+    private static Map<String, Object> decompileProps() {
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("target", strProp("Function entry address (e.g. '0x40116d' or '0040116d') or exact function name."));
+        props.put("include_vars", boolProp("Include local variables, parameters, and referenced globals (default true)."));
+        props.put("offset", intProp("Character offset into pseudocode for large functions (default 0)."));
+        props.put("include_warnings", boolProp("Include decompiler WARNING comments and empty-body/jumptable triage flags (default false)."));
+        props.put("include_line_map", boolProp("Include mapping from C line numbers to machine instruction addresses (default false)."));
+        props.put("include_pcode", enumProp("Include P-code ops: none (default), high (HighFunction IR), or raw (instruction P-code).",
+                "none", "high", "raw"));
+        props.put("simplification_style", enumProp("Decompiler simplification pass style: decompile (default), firstpass, or normalize.",
+                "decompile", "firstpass", "normalize"));
+        return props;
+    }
+
+    private static Map<String, Object> emulateProps() {
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("start_address", strProp("Function name or start address where P-code execution begins."));
+        props.put("max_steps", intProp("Maximum instruction steps before halting (1..50000, default 1000)."));
+        props.put("stop_addresses", Map.of(
+                "type", "array",
+                "description", "Optional list of breakpoint addresses that halt emulation before executing the instruction.",
+                "items", Map.of("type", "string")));
+        props.put("registers", Map.of(
+                "type", "object",
+                "description", "Optional initial register values keyed by register name (integers or 0x-prefixed hex strings)."));
+        props.put("memory_writes", Map.of(
+                "type", "array",
+                "description", "Optional memory seed writes before execution: objects with {address, hex}.",
+                "items", Map.of("type", "object")));
+        props.put("memory_reads", Map.of(
+                "type", "array",
+                "description", "Optional post-execution memory reads: objects with {address, size}.",
+                "items", Map.of("type", "object")));
+        props.put("read_registers", Map.of(
+                "type", "array",
+                "description", "Optional subset of register names to read after emulation completes.",
+                "items", Map.of("type", "string")));
+        return props;
     }
 
     private static Map<String, Object> enumProp(String description, String... values) {

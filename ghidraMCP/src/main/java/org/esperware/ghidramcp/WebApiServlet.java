@@ -130,6 +130,11 @@ final class WebApiServlet extends HttpServlet {
                 Map<String, Object> decompileArgs = new LinkedHashMap<>();
                 decompileArgs.put("target", target);
                 putInt(decompileArgs, "offset", req.getParameter("offset"));
+                putBool(decompileArgs, "include_vars", req.getParameter("include_vars"));
+                putBool(decompileArgs, "include_warnings", req.getParameter("include_warnings"));
+                putBool(decompileArgs, "include_line_map", req.getParameter("include_line_map"));
+                putStr(decompileArgs, "include_pcode", req.getParameter("include_pcode"));
+                putStr(decompileArgs, "simplification_style", req.getParameter("simplification_style"));
                 Map<String, Object> out = new LinkedHashMap<>(ctx.inspect().decompile(decompileArgs));
                 if ("true".equalsIgnoreCase(req.getParameter("disasm"))) {
                     Map<String, Object> disasmArgs = new LinkedHashMap<>();
@@ -139,6 +144,26 @@ final class WebApiServlet extends HttpServlet {
                     out.put("disassembly", ctx.inspect().disassemble(disasmArgs));
                 }
                 sendJson(resp, 200, out);
+            } else if ("/api/v1/cfg".equals(path)) {
+                Map<String, Object> args = new LinkedHashMap<>();
+                putStr(args, "target", req.getParameter("target"));
+                putBool(args, "include_instructions", req.getParameter("include_instructions"));
+                sendJson(resp, 200, ctx.inspect().getCfg(args));
+            } else if ("/api/v1/issues".equals(path)) {
+                Map<String, Object> args = new LinkedHashMap<>();
+                putStr(args, "kind", req.getParameter("kind"));
+                putStr(args, "category", req.getParameter("category"));
+                putStr(args, "cursor", req.getParameter("cursor"));
+                putInt(args, "limit", req.getParameter("limit"));
+                sendJson(resp, 200, ctx.inspect().listIssues(args));
+            } else if ("/api/v1/slice".equals(path)) {
+                Map<String, Object> args = new LinkedHashMap<>();
+                putStr(args, "target", req.getParameter("target"));
+                putStr(args, "direction", req.getParameter("direction"));
+                putStr(args, "var_name", req.getParameter("var_name"));
+                putStr(args, "address", req.getParameter("address"));
+                putInt(args, "max_ops", req.getParameter("max_ops"));
+                sendJson(resp, 200, ctx.inspect().sliceDataflow(args));
             } else if ("/api/v1/symbols".equals(path)) {
                 Map<String, Object> args = new LinkedHashMap<>();
                 putStr(args, "kind", req.getParameter("kind"));
@@ -356,6 +381,10 @@ final class WebApiServlet extends HttpServlet {
 
     private static void putInt(Map<String, Object> args, String key, String val) {
         if (val != null && !val.isBlank()) args.put(key, Integer.parseInt(val.trim()));
+    }
+
+    private static void putBool(Map<String, Object> args, String key, String val) {
+        if (val != null && !val.isBlank()) args.put(key, Boolean.parseBoolean(val.trim()));
     }
 
 }

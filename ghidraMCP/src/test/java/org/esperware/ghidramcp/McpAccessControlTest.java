@@ -12,10 +12,11 @@ import org.junit.jupiter.api.Test;
 class McpAccessControlTest {
     private static final Set<String> READ_TOOLS = Set.of(
             "program_info", "list_functions", "list_symbols", "decompile",
-            "disassemble", "get_xrefs", "read_memory", "search_code", "get_type");
+            "disassemble", "get_xrefs", "read_memory", "search_code", "get_type",
+            "get_cfg", "list_issues", "slice_dataflow", "emulate_snippet");
 
     private static final Set<String> WRITE_TOOLS = Set.of(
-            "apply_edits", "define_type", "revert", "save_checkpoint");
+            "apply_edits", "define_type", "auto_create_struct", "revert", "save_checkpoint");
 
     @Test
     void readOnlySpecsExcludeWritesAndMarkAllReadToolsWithAnnotationsAndDescriptions() {
@@ -59,6 +60,11 @@ class McpAccessControlTest {
         ApiError err4 = assertThrows(ApiError.class, () ->
                 edits.saveCheckpoint(ApiError.AccessMode.READ_ONLY, "subagent", Map.of()));
         assertEquals("READ_ONLY", err4.code);
+
+        ApiError err5 = assertThrows(ApiError.class, () ->
+                edits.autoCreateStruct(ApiError.AccessMode.READ_ONLY, "subagent",
+                        Map.of("expected_version", 0, "function", "0x401000", "var_name", "param_1")));
+        assertEquals("READ_ONLY", err5.code);
     }
 
     @Test

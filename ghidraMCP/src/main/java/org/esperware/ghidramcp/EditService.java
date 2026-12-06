@@ -1,36 +1,59 @@
 package org.esperware.ghidramcp;
 
+import ghidra.app.cmd.data.CreateArrayCmd;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.cmd.function.DeleteFunctionCmd;
+import ghidra.app.decompiler.DecompInterface;
+import ghidra.app.decompiler.DecompileResults;
+import ghidra.app.decompiler.util.FillOutStructureHelper;
 import ghidra.app.util.cparser.C.CParser;
 import ghidra.app.util.cparser.C.ParseException;
 import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.Array;
 import ghidra.program.model.data.BuiltInDataType;
 import ghidra.program.model.data.CategoryPath;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeConflictHandler;
 import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.DataTypePath;
 import ghidra.program.model.data.FunctionDefinition;
 import ghidra.program.model.data.InvalidDataTypeException;
 import ghidra.program.model.data.ParameterDefinition;
+import ghidra.program.model.data.Pointer;
+import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.StandAloneDataTypeManager;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.TypeDef;
+import ghidra.program.model.data.Union;
+import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.CodeUnit;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionSignature;
+import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.ReturnParameterImpl;
 import ghidra.program.model.listing.Variable;
+import ghidra.program.model.listing.VariableStorage;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.pcode.DynamicHash;
+import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
 import ghidra.program.model.pcode.HighSymbol;
+import ghidra.program.model.pcode.HighVariable;
 import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.scalar.Scalar;
+import ghidra.program.model.symbol.Equate;
+import ghidra.program.model.symbol.EquateTable;
+import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
 import ghidra.program.model.symbol.SourceType;
@@ -38,8 +61,10 @@ import ghidra.program.model.symbol.Symbol;
 import ghidra.util.data.DataTypeParser;
 import ghidra.util.task.TaskMonitor;
 import java.io.ByteArrayInputStream;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -60,8 +85,11 @@ final class EditService {
     private static final int MAX_BATCH_OPS = 50;
     private static final int MAX_AUTO_GLOBAL_REFS = 10;
     private static final Pattern SIG_NAME_PATTERN = Pattern.compile("^(.*?)\\b([A-Za-z_][A-Za-z0-9_]*)$");
-    private static final List<String> EDIT_OPS = List.of("create_function", "rename_function", "rename_var",
-            "set_var_type", "rename_global", "set_global_type", "set_signature", "set_comment");
+    private static final List<String> EDIT_OPS = List.of(
+            "create_function", "rename_function", "rename_var", "set_var_type",
+            "rename_global", "set_global_type", "set_signature", "set_comment",
+            "override_callsite", "set_function_flags", "manage_xref", "set_equate",
+            "set_custom_signature", "set_union_field", "fix_code_unit");
     private static final Pattern FUNCTION_POINTER_PATTERN = Pattern.compile("\\(\\s*\\*");
 
     private static final class AddTypesOnly extends DataTypeConflictHandler {
@@ -129,6 +157,7 @@ final class EditService {
         String cDecl = ApiError.reqStr(args, "c_declaration");
         String catText = ApiError.optStr(args, "category");
         String categoryPath = catText == null ? "/mcp" : (catText.startsWith("/") ? catText : "/" + catText);
+        boolean replace = ApiError.optBool(args, "replace", false);
         String reason = ApiError.optStr(args, "reason");
 
         return ws.withWriteLock(() -> {
@@ -187,7 +216,8 @@ final class EditService {
                     return ws.runEdit(() -> {
                         Set<String> existingPaths = new HashSet<>();
                         targetDtm.getAllDataTypes().forEachRemaining(dt -> existingPaths.add(dt.getPathName()));
-                        var conflicts = new AddTypesOnly(existingPaths);
+                        Set<String> replacedPaths = new LinkedHashSet<>();
+                        List<DataType> candidates = new ArrayList<>(parsedTypes.size());
                         for (DataType dt : parsedTypes) {
                             DataType candidate = dt;
                             if (dt.getDataTypeManager() != tempDtm) {
@@ -195,26 +225,73 @@ final class EditService {
                                 candidate.setCategoryPath(cat);
                             }
                             String destPath = candidate.getPathName();
-                            if (existingPaths.contains(destPath)) {
+                            if (!replace && existingPaths.contains(destPath)) {
                                 throw new ApiError("TYPE_EXISTS", "Type already exists: " + destPath, current);
                             }
+                            if (replace && existingPaths.contains(destPath)) {
+                                replacedPaths.add(destPath);
+                            }
+                            candidates.add(candidate);
+                        }
+
+                        Map<String, Function> affectedFuncs = replace
+                                ? findFunctionsReferencingTypes(p, replacedPaths, ProgramAnalyzer.MAX_REANALYSIS_EXTRA_FUNCS)
+                                : Map.of();
+                        Map<String, String> beforeCode = new LinkedHashMap<>();
+                        for (Map.Entry<String, Function> e : affectedFuncs.entrySet()) {
+                            var d = ws.decompileCached(e.getValue(), DECOMPILE_TIMEOUT_SEC);
+                            beforeCode.put(e.getKey(), "complete".equals(d.status()) ? d.code() : null);
+                        }
+
+                        DataTypeConflictHandler conflicts = replace
+                                ? DataTypeConflictHandler.REPLACE_HANDLER
+                                : new AddTypesOnly(existingPaths);
+                        for (DataType candidate : candidates) {
                             DataType resolved = targetDtm.resolve(candidate, conflicts);
                             defined.add(Map.of(
                                     "name", resolved.getName(),
                                     "path", resolved.getPathName(),
                                     "size", resolved.getLength()));
                         }
-                        targetDtm.getAllDataTypes().forEachRemaining(dt -> {
-                            if (!existingPaths.contains(dt.getPathName())) {
-                                inverseOps.add(Map.of("op", "remove_type", "path", dt.getPathName()));
+
+                        if (!replace) {
+                            targetDtm.getAllDataTypes().forEachRemaining(dt -> {
+                                if (!existingPaths.contains(dt.getPathName())) {
+                                    inverseOps.add(Map.of("op", "remove_type", "path", dt.getPathName()));
+                                }
+                            });
+                            Collections.reverse(inverseOps);
+                        }
+
+                        List<String> reanalysisPasses = List.of();
+                        List<VersionStore.FunctionDiff> storedDiffs = new ArrayList<>();
+                        List<Map<String, Object>> apiDiffs = new ArrayList<>();
+                        if (replace && !affectedFuncs.isEmpty()) {
+                            ProgramAnalyzer.CommitImpact impact = new ProgramAnalyzer.CommitImpact();
+                            for (Function fn : affectedFuncs.values()) {
+                                impact.dataOrTypeChangedFuncs.add(fn.getEntryPoint());
                             }
-                        });
-                        Collections.reverse(inverseOps);
-                        ws.invalidateCache();
+                            ProgramAnalyzer.ReanalysisResult re = ProgramAnalyzer.reanalyzeAfterCommit(p, impact);
+                            reanalysisPasses = re.passes();
+                            ws.invalidateCache();
+                            collectFunctionDiffs(affectedFuncs, beforeCode, storedDiffs, apiDiffs);
+                        } else {
+                            ws.invalidateCache();
+                        }
+
                         long newVer = persistVersion(actor, "define_type", reason,
-                                List.of(Map.of("op", "define_type", "category", categoryPath, "c_declaration", cDecl)),
-                                inverseOps, List.of());
-                        return Map.of("ok", true, "version", newVer, "previous_version", current, "defined_types", defined);
+                                List.of(Map.of("op", "define_type", "category", categoryPath,
+                                        "replace", replace, "c_declaration", cDecl)),
+                                inverseOps, storedDiffs);
+                        Map<String, Object> out = new LinkedHashMap<>();
+                        out.put("ok", true);
+                        out.put("version", newVer);
+                        out.put("previous_version", current);
+                        out.put("replaced", replace);
+                        out.put("defined_types", defined);
+                        out.put("reanalysis_passes", reanalysisPasses);
+                        if (!apiDiffs.isEmpty()) out.put("diffs", apiDiffs);
+                        return out;
                     });
                 } catch (ApiError err) {
                     throw new ApiError(err.code, err.getMessage(), current);
@@ -222,6 +299,161 @@ final class EditService {
                     throw new ApiError("EDIT_FAILED",
                             ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), current);
                 }
+            }
+        });
+    }
+
+    Map<String, Object> autoCreateStruct(ApiError.AccessMode mode, String actor, Map<String, Object> args)
+            throws Exception {
+        requireWrite(mode);
+        long expected = ApiError.reqLong(args, "expected_version", store.currentVersion());
+        String fnTarget = ApiError.reqStr(args, "function");
+        String varName = ApiError.reqStr(args, "var_name");
+        String structName = ApiError.optStr(args, "struct_name");
+        String catText = ApiError.optStr(args, "category");
+        String categoryPath = catText == null ? "/mcp" : (catText.startsWith("/") ? catText : "/" + catText);
+        String reason = ApiError.optStr(args, "reason");
+
+        return ws.withWriteLock(() -> {
+            long current = store.currentVersion();
+            if (expected != current) {
+                throw new ApiError("STALE_VERSION",
+                        "Version mismatch: expected " + expected + ", current is " + current, current);
+            }
+            CategoryPath cat;
+            try {
+                cat = new CategoryPath(categoryPath);
+            } catch (IllegalArgumentException ex) {
+                throw new ApiError("INVALID_ARGUMENT", "Invalid category '" + categoryPath + "': "
+                        + ex.getMessage() + ". Use a path such as /mcp", current);
+            }
+
+            try {
+                return ws.runEdit(() -> {
+                    Program p = ws.program();
+                    DataTypeManager dtm = p.getDataTypeManager();
+                    Function fn = ws.resolveFunction(fnTarget);
+                    String fnAddr = fn.getEntryPoint().toString();
+
+                    if (structName != null) {
+                        DataType existing = dtm.getDataType(new DataTypePath(cat, structName));
+                        if (existing != null) {
+                            throw new ApiError("TYPE_EXISTS",
+                                    "Type already exists: " + existing.getPathName(), current);
+                        }
+                    }
+
+                    Map<String, Function> tracked = new LinkedHashMap<>();
+                    tracked.put(fnAddr, fn);
+                    int callersAdded = 0;
+                    for (Function caller : fn.getCallingFunctions(TaskMonitor.DUMMY)) {
+                        if (callersAdded >= ProgramAnalyzer.MAX_REANALYSIS_EXTRA_FUNCS) break;
+                        if (tracked.putIfAbsent(caller.getEntryPoint().toString(), caller) == null) {
+                            callersAdded++;
+                        }
+                    }
+                    Map<String, String> beforeCode = new LinkedHashMap<>();
+                    for (Map.Entry<String, Function> e : tracked.entrySet()) {
+                        var d = ws.decompileCached(e.getValue(), DECOMPILE_TIMEOUT_SEC);
+                        beforeCode.put(e.getKey(), "complete".equals(d.status()) ? d.code() : null);
+                    }
+
+                    Structure resolvedStruct;
+                    boolean isParam;
+                    FillOutStructureHelper helper = new FillOutStructureHelper(p, TaskMonitor.DUMMY);
+                    DecompInterface di = helper.setUpDecompiler(ProgramAnalyzer.buildDecompileOptions(p));
+                    if (di == null) {
+                        throw new ApiError("EDIT_FAILED", "Could not initialize structure-recovery decompiler", current);
+                    }
+                    try {
+                        DecompileResults dr = di.decompileFunction(fn, DECOMPILE_TIMEOUT_SEC, TaskMonitor.DUMMY);
+                        if (dr == null || !dr.decompileCompleted() || dr.getHighFunction() == null) {
+                            throw new ApiError("EDIT_FAILED",
+                                    "Could not decompile " + fn.getName() + " for auto_create_struct", current);
+                        }
+                        HighFunction hf = dr.getHighFunction();
+                        HighSymbol targetSym = null;
+                        if (hf.getLocalSymbolMap() != null) {
+                            var symIt = hf.getLocalSymbolMap().getSymbols();
+                            while (symIt.hasNext()) {
+                                HighSymbol hs = symIt.next();
+                                if (!hs.isGlobal() && varName.equals(hs.getName())) {
+                                    targetSym = hs;
+                                    break;
+                                }
+                            }
+                        }
+                        if (targetSym == null) {
+                            throw new ApiError("VARIABLE_NOT_FOUND",
+                                    "Variable '" + varName + "' not found in " + fn.getName(), current);
+                        }
+                        isParam = targetSym.isParameter();
+                        HighVariable hv = targetSym.getHighVariable();
+                        Structure recovered = hv == null ? null
+                                : helper.processStructure(hv, fn, false, false, di);
+                        if (recovered == null) {
+                            throw new ApiError("EDIT_FAILED",
+                                    "No structure fields recovered for variable '" + varName + "' in " + fn.getName(),
+                                    current);
+                        }
+
+                        DataType existingBase = unwrapStructPointer(targetSym.getDataType());
+                        if (recovered.getDataTypeManager() == dtm && existingBase == recovered) {
+                            resolvedStruct = recovered;
+                        } else {
+                            if (structName != null) {
+                                recovered.setName(structName);
+                            }
+                            recovered.setCategoryPath(cat);
+                            DataType resolvedDt = dtm.resolve(recovered, DataTypeConflictHandler.DEFAULT_HANDLER);
+                            if (!(resolvedDt instanceof Structure s)) {
+                                throw new ApiError("EDIT_FAILED",
+                                        "Resolved auto struct is not a Structure: " + resolvedDt.getPathName(), current);
+                            }
+                            resolvedStruct = s;
+                            PointerDataType ptr = new PointerDataType(resolvedStruct, dtm);
+                            HighFunctionDBUtil.updateDBVariable(targetSym, null, ptr, SourceType.USER_DEFINED);
+                        }
+                    } finally {
+                        try {
+                            di.closeProgram();
+                        } catch (Exception ignored) {
+                        }
+                        di.dispose();
+                    }
+
+                    ProgramAnalyzer.CommitImpact impact = new ProgramAnalyzer.CommitImpact();
+                    impact.dataOrTypeChangedFuncs.add(fn.getEntryPoint());
+                    if (isParam) {
+                        impact.signatureChangedFuncs.add(fn.getEntryPoint());
+                    }
+                    ProgramAnalyzer.ReanalysisResult re = ProgramAnalyzer.reanalyzeAfterCommit(p, impact);
+                    ws.invalidateCache();
+
+                    List<VersionStore.FunctionDiff> storedDiffs = new ArrayList<>();
+                    List<Map<String, Object>> apiDiffs = new ArrayList<>();
+                    collectFunctionDiffs(Map.of(fnAddr, fn), beforeCode, storedDiffs, apiDiffs);
+                    appendPropagatedDiffs(tracked.values(), beforeCode, Set.of(fnAddr), storedDiffs, apiDiffs);
+
+                    long newVer = persistVersion(actor, "auto_create_struct", reason,
+                            List.of(Map.of("op", "auto_create_struct", "function", fnAddr,
+                                    "var_name", varName, "struct_path", resolvedStruct.getPathName())),
+                            List.of(), storedDiffs);
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("ok", true);
+                    out.put("version", newVer);
+                    out.put("previous_version", current);
+                    out.put("struct", InspectService.describeType(resolvedStruct));
+                    out.put("reanalysis_passes", re.passes());
+                    out.put("diffs", apiDiffs);
+                    return out;
+                });
+            } catch (ApiError err) {
+                throw err.withVersion(current);
+            } catch (Exception ex) {
+                throw new ApiError("EDIT_FAILED",
+                        ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), current);
             }
         });
     }
@@ -242,15 +474,112 @@ final class EditService {
                 throw new ApiError("INVALID_ARGUMENT",
                         "to_version must be >= 0 and < current version (" + current + ")", current);
             }
+            String effectiveReason = reason != null ? reason : "revert to v" + toVersion;
+            if (ws.hasSnapshot(toVersion)) {
+                return revertViaSnapshot(actor, effectiveReason, toVersion, current);
+            }
             List<Map<String, Object>> ops = store.inverseOpsRange(toVersion, current);
             if (ops.isEmpty()) {
                 throw new ApiError("REVERT_UNAVAILABLE", "No reversible operations between v" + toVersion + " and v" + current, current);
             }
-            String effectiveReason = reason != null ? reason : "revert to v" + toVersion;
             Map<String, Object> res = executeBatch("revert", actor, effectiveReason, ops);
             res.put("reverted_to", toVersion);
+            res.put("revert_mode", "inverse_ops");
             return res;
         });
+    }
+
+    private Map<String, Object> revertViaSnapshot(
+            String actor, String reason, long toVersion, long current) throws Exception {
+        Set<String> touchedAddrs = store.touchedFunctionAddresses(toVersion, current);
+        Program curProg = ws.program();
+        Map<String, String> beforeCode = new LinkedHashMap<>();
+        Map<String, String> beforeNames = new LinkedHashMap<>();
+        for (String addrStr : touchedAddrs) {
+            Address a = ws.parseAddress(addrStr);
+            Function fn = a == null ? null : curProg.getFunctionManager().getFunctionAt(a);
+            if (fn != null) {
+                beforeNames.put(addrStr, fn.getName());
+                var d = ws.decompileCached(fn, DECOMPILE_TIMEOUT_SEC);
+                beforeCode.put(addrStr, "complete".equals(d.status()) ? d.code() : null);
+            }
+        }
+
+        ProgramWorkspace.RestoreGuard guard = ws.restoreSnapshot(toVersion);
+        try {
+            Program restoredProg = ws.program();
+            List<VersionStore.FunctionDiff> storedDiffs = new ArrayList<>();
+            List<Map<String, Object>> apiDiffs = new ArrayList<>();
+
+            for (String addrStr : touchedAddrs) {
+                Address a = ws.parseAddress(addrStr);
+                Function liveFn = a == null ? null : restoredProg.getFunctionManager().getFunctionAt(a);
+                String before = beforeCode.get(addrStr);
+                if (liveFn == null) {
+                    String delName = beforeNames.getOrDefault(addrStr, "FUN_" + addrStr);
+                    String diff = before != null ? ApiError.unifiedDiff(delName + " @ " + addrStr, before, "") : "";
+                    storedDiffs.add(new VersionStore.FunctionDiff(addrStr, delName, before, "", diff, "deleted"));
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("function_address", addrStr);
+                    entry.put("function_name", delName);
+                    entry.put("decompile_status", "deleted");
+                    entry.put("diff", diff);
+                    entry.put("variables", List.of());
+                    apiDiffs.add(entry);
+                    continue;
+                }
+                ProgramWorkspace.LiveDecompile after = ws.decompileFresh(liveFn, DECOMPILE_TIMEOUT_SEC);
+                String afterText = "complete".equals(after.status()) ? after.code() : null;
+                String effectiveBefore = before != null ? before : "";
+                String diff = afterText != null
+                        ? ApiError.unifiedDiff(liveFn.getName() + " @ " + addrStr, effectiveBefore, afterText)
+                        : "";
+                storedDiffs.add(new VersionStore.FunctionDiff(
+                        addrStr, liveFn.getName(), before, afterText, diff, after.status()));
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("function_address", addrStr);
+                entry.put("function_name", liveFn.getName());
+                entry.put("decompile_status", after.status());
+                if (after.error() != null) entry.put("decompile_error", after.error());
+                entry.put("diff", diff);
+                entry.put("variables", ws.extractVariables(liveFn, after.highFunction()));
+                apiDiffs.add(entry);
+            }
+
+            List<Map<String, Object>> ops = List.of(Map.of(
+                    "op", "snapshot_revert",
+                    "to_version", toVersion,
+                    "from_version", current));
+            List<Map<String, Object>> inv = List.of(Map.of(
+                    "op", "snapshot_revert",
+                    "to_version", current));
+            long newVer = persistVersion(actor, "revert", reason, ops, inv, storedDiffs);
+            guard.commitCleanup();
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("version", newVer);
+            out.put("previous_version", current);
+            out.put("reverted_to", toVersion);
+            out.put("revert_mode", "snapshot");
+            out.put("diffs", apiDiffs);
+            return out;
+        } catch (Throwable failure) {
+            if (ws.isSavingVersion()) {
+                ws.markRecoveryRequired();
+            } else {
+                guard.rollbackRestore();
+            }
+            if (ws.recoveryRequired() && failure instanceof Exception) {
+                ApiError err = new ApiError("RECOVERY_REQUIRED", "Restart the server to recover the workspace", current);
+                err.initCause(failure);
+                throw err;
+            }
+            if (failure instanceof ApiError err) throw err.withVersion(current);
+            throw new ApiError("EDIT_FAILED",
+                    failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage(),
+                    current);
+        }
     }
 
     Map<String, Object> saveCheckpoint(ApiError.AccessMode mode, String actor, Map<String, Object> args) throws Exception {
@@ -301,14 +630,27 @@ final class EditService {
             var d = ws.decompileCached(e.getValue(), DECOMPILE_TIMEOUT_SEC);
             beforeCode.put(e.getKey(), "complete".equals(d.status()) ? d.code() : null);
         }
+        if ("apply_edits".equals(operation)) {
+            for (Address candAddr : pre.propagationCandidateAddrs) {
+                Function cf = p.getFunctionManager().getFunctionAt(candAddr);
+                if (cf == null) continue;
+                String key = cf.getEntryPoint().toString();
+                if (!beforeCode.containsKey(key)) {
+                    var d = ws.decompileCached(cf, DECOMPILE_TIMEOUT_SEC);
+                    beforeCode.put(key, "complete".equals(d.status()) ? d.code() : null);
+                }
+            }
+        }
 
         // Revert ops name variables as they are at that step, so only apply_edits needs the snapshot.
         BatchVars vars = new BatchVars();
         vars.checkNames = "apply_edits".equals(operation);
         if (vars.checkNames) snapshotVariables(ops, pre, vars);
+        ProgramAnalyzer.CommitImpact impact = "apply_edits".equals(operation)
+                ? new ProgramAnalyzer.CommitImpact() : null;
         List<List<Map<String, Object>>> perOpInverses = new ArrayList<>();
         for (editIndex = 0; editIndex < ops.size(); editIndex++) {
-            List<Map<String, Object>> inv = applyOp(ops.get(editIndex), vars);
+            List<Map<String, Object>> inv = applyOp(ops.get(editIndex), vars, impact);
             if (inv != null && !inv.isEmpty()) perOpInverses.add(inv);
             if ("revert".equals(operation)) vars.renamed.clear();
             ws.invalidateCache();
@@ -323,16 +665,63 @@ final class EditService {
             }
         }
 
+        List<String> reanalysisPasses = List.of();
+        Set<Function> extraImpacted = Set.of();
+        if (impact != null && !impact.isEmpty()) {
+            ProgramAnalyzer.ReanalysisResult re = ProgramAnalyzer.reanalyzeAfterCommit(p, impact);
+            reanalysisPasses = re.passes();
+            extraImpacted = re.impactedFunctions();
+            ws.invalidateCache();
+        }
+
         List<VersionStore.FunctionDiff> storedDiffs = new ArrayList<>();
         List<Map<String, Object>> apiDiffs = new ArrayList<>();
-        for (Map.Entry<String, Function> e : pre.touchedFunctions.entrySet()) {
+        collectBatchFunctionDiffs(
+                p, pre.touchedFunctions, beforeCode, pre.pendingCreatedAddrs, beforeNames, storedDiffs, apiDiffs);
+        appendPropagatedDiffs(extraImpacted, beforeCode, pre.touchedFunctions.keySet(), storedDiffs, apiDiffs);
+
+        List<Map<String, Object>> inverseOps = new ArrayList<>();
+        Collections.reverse(perOpInverses);
+        for (List<Map<String, Object>> group : perOpInverses) {
+            inverseOps.addAll(group);
+        }
+        long newVersion = persistVersion(actor, operation, reason, ops, inverseOps, storedDiffs);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("version", newVersion);
+        out.put("previous_version", current);
+        if ("apply_edits".equals(operation)) {
+            out.put("reanalysis_passes", reanalysisPasses);
+        }
+        out.put("diffs", apiDiffs);
+        return out;
+    }
+
+    private void collectFunctionDiffs(
+            Map<String, Function> funcs,
+            Map<String, String> beforeCode,
+            List<VersionStore.FunctionDiff> storedDiffs,
+            List<Map<String, Object>> apiDiffs) throws Exception {
+        collectBatchFunctionDiffs(ws.program(), funcs, beforeCode, Set.of(), Map.of(), storedDiffs, apiDiffs);
+    }
+
+    private void collectBatchFunctionDiffs(
+            Program p,
+            Map<String, Function> funcs,
+            Map<String, String> beforeCode,
+            Set<String> createdAddrs,
+            Map<String, String> beforeNames,
+            List<VersionStore.FunctionDiff> storedDiffs,
+            List<Map<String, Object>> apiDiffs) throws Exception {
+        for (Map.Entry<String, Function> e : funcs.entrySet()) {
             String addr = e.getKey();
             Address entryAddr = ws.parseAddress(addr);
             Function liveFn = entryAddr == null ? null : p.getFunctionManager().getFunctionAt(entryAddr);
             String before = beforeCode.get(addr);
 
             if (liveFn == null) {
-                String delName = beforeNames.get(addr);
+                String delName = beforeNames.getOrDefault(addr, e.getValue().getName());
                 String diff = before != null ? ApiError.unifiedDiff(delName + " @ " + addr, before, "") : "";
                 storedDiffs.add(new VersionStore.FunctionDiff(addr, delName, before, "", diff, "deleted"));
 
@@ -348,7 +737,7 @@ final class EditService {
 
             ProgramWorkspace.LiveDecompile after = ws.decompileFresh(liveFn, DECOMPILE_TIMEOUT_SEC);
             String afterText = "complete".equals(after.status()) ? after.code() : null;
-            String effectiveBefore = before != null ? before : (pre.pendingCreatedAddrs.contains(addr) ? "" : null);
+            String effectiveBefore = before != null ? before : (createdAddrs.contains(addr) ? "" : null);
             String diff = (effectiveBefore != null && afterText != null)
                     ? ApiError.unifiedDiff(liveFn.getName() + " @ " + addr, effectiveBefore, afterText)
                     : "";
@@ -363,20 +752,38 @@ final class EditService {
             entry.put("variables", ws.extractVariables(liveFn, after.highFunction()));
             apiDiffs.add(entry);
         }
+    }
 
-        List<Map<String, Object>> inverseOps = new ArrayList<>();
-        Collections.reverse(perOpInverses);
-        for (List<Map<String, Object>> group : perOpInverses) {
-            inverseOps.addAll(group);
+    private void appendPropagatedDiffs(
+            Collection<Function> candidates,
+            Map<String, String> beforeCode,
+            Set<String> alreadyEmitted,
+            List<VersionStore.FunctionDiff> storedDiffs,
+            List<Map<String, Object>> apiDiffs) throws Exception {
+        if (candidates == null || candidates.isEmpty()) return;
+        Set<String> seen = new LinkedHashSet<>(alreadyEmitted);
+        for (Function fn : candidates) {
+            if (fn == null || fn.isDeleted()) continue;
+            String addr = fn.getEntryPoint().toString();
+            if (!seen.add(addr)) continue;
+            ProgramWorkspace.LiveDecompile after = ws.decompileFresh(fn, DECOMPILE_TIMEOUT_SEC);
+            String afterText = "complete".equals(after.status()) ? after.code() : null;
+            String before = beforeCode.get(addr);
+            if (before != null && Objects.equals(before, afterText)) continue;
+            String diff = (before != null && afterText != null)
+                    ? ApiError.unifiedDiff(fn.getName() + " @ " + addr, before, afterText)
+                    : "";
+            storedDiffs.add(new VersionStore.FunctionDiff(addr, fn.getName(), before, afterText, diff, after.status()));
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("function_address", addr);
+            entry.put("function_name", fn.getName());
+            entry.put("decompile_status", after.status());
+            if (after.error() != null) entry.put("decompile_error", after.error());
+            entry.put("propagated", true);
+            entry.put("diff", diff);
+            entry.put("variables", ws.extractVariables(fn, after.highFunction()));
+            apiDiffs.add(entry);
         }
-        long newVersion = persistVersion(actor, operation, reason, ops, inverseOps, storedDiffs);
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        out.put("version", newVersion);
-        out.put("previous_version", current);
-        out.put("diffs", apiDiffs);
-        return out;
     }
 
     private long persistVersion(String actor, String operation, String reason, List<Map<String, Object>> ops,
@@ -419,7 +826,10 @@ final class EditService {
                     String target = ApiError.reqStr(op, "target");
                     String sig = ApiError.reqStr(op, "signature");
                     Function fn = resolvePreFunction(target, pre);
-                    if (fn != null) pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                    if (fn != null) {
+                        pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                        recordCallersForPropagation(fn, pre);
+                    }
                     String sigName = extractSignatureName(sig);
                     if (sigName != null) {
                         if (fn != null) pre.fnAliases.put(sigName.toLowerCase(Locale.ROOT), fn);
@@ -427,6 +837,77 @@ final class EditService {
                             String pending = pendingCreatedAddr(target, pre);
                             if (pending != null) pre.pendingCreatedNames.put(sigName.toLowerCase(Locale.ROOT), pending);
                         }
+                    }
+                }
+                case "set_custom_signature" -> {
+                    Function fn = resolvePreFunction(ApiError.reqStr(op, "target"), pre);
+                    if (fn != null) {
+                        pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                        recordCallersForPropagation(fn, pre);
+                        String newName = ApiError.optStr(op, "name");
+                        if (newName != null) pre.fnAliases.put(newName.toLowerCase(Locale.ROOT), fn);
+                    }
+                }
+                case "override_callsite" -> {
+                    String fnHint = ApiError.optStr(op, "function");
+                    Function fn = null;
+                    if (fnHint != null) {
+                        fn = resolvePreFunction(fnHint, pre);
+                    } else {
+                        Address cs = ws.parseAddress(ApiError.reqStr(op, "callsite"));
+                        if (cs != null) fn = p.getFunctionManager().getFunctionContaining(cs);
+                    }
+                    if (fn != null) {
+                        pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                        recordCallersForPropagation(fn, pre);
+                    }
+                }
+                case "set_function_flags" -> {
+                    Function fn = resolvePreFunction(ApiError.reqStr(op, "target"), pre);
+                    if (fn != null) {
+                        pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                        recordCallersForPropagation(fn, pre);
+                    }
+                }
+                case "manage_xref" -> {
+                    Address from = ws.parseAddress(ApiError.reqStr(op, "from"));
+                    Address to = ws.parseAddress(ApiError.reqStr(op, "to"));
+                    Function fromFn = from == null ? null : p.getFunctionManager().getFunctionContaining(from);
+                    if (fromFn != null) pre.touchedFunctions.putIfAbsent(fromFn.getEntryPoint().toString(), fromFn);
+                    Function toFn = to == null ? null : p.getFunctionManager().getFunctionContaining(to);
+                    if (toFn != null) pre.touchedFunctions.putIfAbsent(toFn.getEntryPoint().toString(), toFn);
+                }
+                case "set_equate" -> {
+                    Address addr = ws.parseAddress(ApiError.reqStr(op, "address"));
+                    Function fn = addr == null ? null : p.getFunctionManager().getFunctionContaining(addr);
+                    if (fn != null) pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                }
+                case "set_union_field" -> {
+                    Function fn = resolvePreFunction(ApiError.reqStr(op, "function"), pre);
+                    if (fn != null) pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                }
+                case "fix_code_unit" -> {
+                    String action = ApiError.reqStr(op, "action");
+                    String target = ApiError.reqStr(op, "target");
+                    if ("set_function_body".equals(action)) {
+                        Function fn = resolvePreFunction(target, pre);
+                        if (fn != null) {
+                            pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                            recordCallersForPropagation(fn, pre);
+                        }
+                    } else if ("create_array".equals(action)) {
+                        Address addr = ws.parseAddress(target);
+                        String fnHint = ApiError.optStr(op, "function");
+                        if (fnHint != null) {
+                            Function fn = resolvePreFunction(fnHint, pre);
+                            if (fn != null) pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                        } else if (addr != null) {
+                            addReferencingFunctions(p, addr, addr, pre.touchedFunctions, MAX_AUTO_GLOBAL_REFS);
+                        }
+                    } else {
+                        Address addr = ws.parseAddress(target);
+                        Function fn = addr == null ? null : p.getFunctionManager().getFunctionContaining(addr);
+                        if (fn != null) pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
                     }
                 }
                 case "rename_var", "set_var_type", "reset_var" -> {
@@ -566,7 +1047,16 @@ final class EditService {
         }
     }
 
-    private List<Map<String, Object>> applyOp(Map<String, Object> op, BatchVars vars) throws Exception {
+    private static void recordCallersForPropagation(Function fn, PreResolution pre) {
+        int added = 0;
+        for (Function caller : fn.getCallingFunctions(TaskMonitor.DUMMY)) {
+            if (added >= ProgramAnalyzer.MAX_REANALYSIS_EXTRA_FUNCS) break;
+            if (pre.propagationCandidateAddrs.add(caller.getEntryPoint())) added++;
+        }
+    }
+
+    private List<Map<String, Object>> applyOp(
+            Map<String, Object> op, BatchVars vars, ProgramAnalyzer.CommitImpact impact) throws Exception {
         String kind = ApiError.reqStr(op, "op");
         Program p = ws.program();
 
@@ -616,13 +1106,20 @@ final class EditService {
             case "reset_var" -> removeStoredVariable(op);
             case "rename_global" -> List.of(renameGlobalOp(op));
             case "reset_global_name" -> List.of(resetGlobalNameOp(op));
-            case "set_global_type" -> setGlobalTypeOp(op);
+            case "set_global_type" -> setGlobalTypeOp(op, impact);
             case "clear_data" -> clearDataOp(op);
-            case "set_signature" -> List.of(setSignatureOp(op, vars));
+            case "set_signature" -> List.of(setSignatureOp(op, vars, impact));
             case "reset_signature" -> List.of(resetSignatureOp(op));
-            case "create_function" -> createFunctionOp(op);
+            case "create_function" -> createFunctionOp(op, impact);
             case "delete_function" -> deleteFunctionOp(op);
             case "set_comment" -> List.of(applyComment(op, vars));
+            case "override_callsite" -> overrideCallsiteOp(op, impact);
+            case "set_function_flags" -> setFunctionFlagsOp(op, impact);
+            case "manage_xref" -> manageXrefOp(op, impact);
+            case "set_equate" -> setEquateOp(op);
+            case "set_custom_signature" -> setCustomSignatureOp(op, vars, impact);
+            case "set_union_field" -> setUnionFieldOp(op, impact);
+            case "fix_code_unit" -> fixCodeUnitOp(op, impact);
             case "remove_type" -> {
                 String path = ApiError.reqStr(op, "path");
                 DataType dt = p.getDataTypeManager().getDataType(path);
@@ -700,7 +1197,8 @@ final class EditService {
         return redo;
     }
 
-    private List<Map<String, Object>> setGlobalTypeOp(Map<String, Object> op) throws Exception {
+    private List<Map<String, Object>> setGlobalTypeOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) throws Exception {
         Program p = ws.program();
         String target = ApiError.reqStr(op, "target");
         Address addr = null;
@@ -781,6 +1279,15 @@ final class EditService {
         applyCommentsToData(newData, preservedStartComments, op.get("comments"));
 
         String fnHint = ApiError.optStr(op, "function");
+        if (impact != null) {
+            Map<String, Function> refs = new LinkedHashMap<>();
+            addReferencingFunctions(p, addr, clearEnd, refs, MAX_AUTO_GLOBAL_REFS);
+            for (Function rf : refs.values()) impact.dataOrTypeChangedFuncs.add(rf.getEntryPoint());
+            if (fnHint != null) {
+                Function hinted = ws.resolveFunction(fnHint);
+                impact.dataOrTypeChangedFuncs.add(hinted.getEntryPoint());
+            }
+        }
         long clearLen = clearEnd.subtract(addr) + 1L;
         List<Map<String, Object>> inv = new ArrayList<>();
         Map<String, Object> clearInv = new LinkedHashMap<>();
@@ -827,7 +1334,8 @@ final class EditService {
         return inv;
     }
 
-    private Map<String, Object> setSignatureOp(Map<String, Object> op, BatchVars vars) throws Exception {
+    private Map<String, Object> setSignatureOp(
+            Map<String, Object> op, BatchVars vars, ProgramAnalyzer.CommitImpact impact) throws Exception {
         Program p = ws.program();
         Function fn = ws.resolveFunction(ApiError.reqStr(op, "target"));
         String oldSig = fn.getPrototypeString(false, false);
@@ -896,6 +1404,9 @@ final class EditService {
             vars.declared.computeIfAbsent(fnAddr, k -> new HashSet<>()).add(pd.getName());
             vars.renamed.getOrDefault(fnAddr, new HashMap<>()).remove(pd.getName());
         }
+        if (impact != null) {
+            impact.signatureChangedFuncs.add(fn.getEntryPoint());
+        }
         Map<String, Object> inverse = new LinkedHashMap<>();
         inverse.put("op", defaultSignature ? "reset_signature" : "set_signature");
         inverse.put("target", fnAddr);
@@ -939,7 +1450,8 @@ final class EditService {
         return redo;
     }
 
-    private List<Map<String, Object>> createFunctionOp(Map<String, Object> op) {
+    private List<Map<String, Object>> createFunctionOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) {
         Program p = ws.program();
         String target = ApiError.reqStr(op, "target");
         Address addr = ws.parseAddress(target);
@@ -978,6 +1490,9 @@ final class EditService {
         if (!ok || created == null) {
             String detail = cmd.getStatusMsg() != null ? ": " + cmd.getStatusMsg() : "";
             throw new ApiError("EDIT_FAILED", "Could not create function at " + addr + detail, null);
+        }
+        if (impact != null) {
+            impact.codeOrCfgChangedAddrs.add(addr);
         }
         return List.of(Map.of("op", "delete_function", "target", addr.toString(), "drop_label", unnamedBefore));
     }
@@ -1046,6 +1561,655 @@ final class EditService {
         cu.setComment(ghidraType, normalizedText);
         return Map.of("op", "set_comment", "comment_type", ctype, "target", addr.toString(),
                 "text", old == null ? "" : old);
+    }
+
+    private List<Map<String, Object>> overrideCallsiteOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) throws Exception {
+        Program p = ws.program();
+        String callsiteStr = ApiError.reqStr(op, "callsite");
+        Address callsiteAddr = ws.parseAddress(callsiteStr);
+        if (callsiteAddr == null) {
+            throw new ApiError("INVALID_ARGUMENT", "Invalid callsite address: " + callsiteStr, null);
+        }
+        String fnHint = ApiError.optStr(op, "function");
+        Function fn = fnHint != null ? ws.resolveFunction(fnHint)
+                : p.getFunctionManager().getFunctionContaining(callsiteAddr);
+        if (fn == null) {
+            throw new ApiError("FUNCTION_NOT_FOUND", "No function contains callsite " + callsiteAddr, null);
+        }
+        if (p.getListing().getInstructionAt(callsiteAddr) == null) {
+            throw new ApiError("NOT_FOUND", "No instruction at callsite " + callsiteAddr, null);
+        }
+        String sigText = ApiError.reqStr(op, "signature");
+        FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), null);
+        FunctionDefinition def;
+        try {
+            def = parser.parse(null, sigText);
+        } catch (ParseException ex) {
+            throw new ApiError("INVALID_SIGNATURE", ex.getMessage() + functionPointerHint(sigText), null);
+        }
+        HighFunctionDBUtil.writeOverride(fn, callsiteAddr, def);
+        if (impact != null) {
+            impact.signatureChangedFuncs.add(fn.getEntryPoint());
+        }
+        return List.of();
+    }
+
+    private List<Map<String, Object>> setFunctionFlagsOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) {
+        Program p = ws.program();
+        Function fn = ws.resolveFunction(ApiError.reqStr(op, "target"));
+        boolean hasNoReturn = op.get("no_return") != null;
+        boolean hasInline = op.get("inline") != null;
+        boolean hasCallFixup = op.get("call_fixup") != null;
+        boolean hasThunkTarget = op.get("thunk_target") != null;
+        if (!hasNoReturn && !hasInline && !hasCallFixup && !hasThunkTarget) {
+            throw new ApiError("INVALID_ARGUMENT",
+                    "set_function_flags requires at least one of no_return, inline, call_fixup, thunk_target", null);
+        }
+
+        Map<String, Object> inv = new LinkedHashMap<>();
+        inv.put("op", "set_function_flags");
+        inv.put("target", fn.getEntryPoint().toString());
+        if (hasNoReturn) {
+            boolean oldVal = fn.hasNoReturn();
+            boolean newVal = ApiError.optBool(op, "no_return", oldVal);
+            fn.setNoReturn(newVal);
+            inv.put("no_return", oldVal);
+            if (impact != null && oldVal != newVal) {
+                impact.noReturnToggledFuncs.add(fn.getEntryPoint());
+            }
+        }
+        if (hasInline) {
+            boolean oldVal = fn.isInline();
+            boolean newVal = ApiError.optBool(op, "inline", oldVal);
+            fn.setInline(newVal);
+            inv.put("inline", oldVal);
+            if (impact != null) {
+                impact.flagsChangedFuncs.add(fn.getEntryPoint());
+            }
+        }
+        if (hasCallFixup) {
+            String oldFixup = fn.getCallFixup();
+            String rawFixup = ApiError.reqRawStr(op, "call_fixup").trim();
+            if (rawFixup.isEmpty()) {
+                fn.setCallFixup(null);
+            } else {
+                String[] known = p.getCompilerSpec().getPcodeInjectLibrary().getCallFixupNames();
+                if (known == null || !Set.of(known).contains(rawFixup)) {
+                    throw new ApiError("INVALID_ARGUMENT", "Unknown call_fixup '" + rawFixup
+                            + "'. Valid fixups: " + (known == null ? "[]" : String.join(", ", known)), null);
+                }
+                fn.setCallFixup(rawFixup);
+            }
+            inv.put("call_fixup", oldFixup == null ? "" : oldFixup);
+            if (impact != null) {
+                impact.flagsChangedFuncs.add(fn.getEntryPoint());
+            }
+        }
+        if (hasThunkTarget) {
+            Function oldThunk = fn.getThunkedFunction(false);
+            String rawThunk = ApiError.reqRawStr(op, "thunk_target").trim();
+            if (rawThunk.isEmpty()) {
+                fn.setThunkedFunction(null);
+            } else {
+                Function targetFn = ws.resolveFunction(rawThunk);
+                if (targetFn.getEntryPoint().equals(fn.getEntryPoint())) {
+                    throw new ApiError("INVALID_ARGUMENT", "Function cannot thunk itself", null);
+                }
+                fn.setThunkedFunction(targetFn);
+            }
+            inv.put("thunk_target", oldThunk == null ? "" : oldThunk.getEntryPoint().toString());
+            if (impact != null) {
+                impact.flagsChangedFuncs.add(fn.getEntryPoint());
+            }
+        }
+        return List.of(inv);
+    }
+
+    private List<Map<String, Object>> manageXrefOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) {
+        Program p = ws.program();
+        String action = ApiError.reqStr(op, "action");
+        if (!List.of("add", "remove").contains(action)) {
+            throw new ApiError("INVALID_ARGUMENT", "manage_xref action must be add or remove", null);
+        }
+        Address fromAddr = ws.parseAddress(ApiError.reqStr(op, "from"));
+        Address toAddr = ws.parseAddress(ApiError.reqStr(op, "to"));
+        if (fromAddr == null || toAddr == null) {
+            throw new ApiError("INVALID_ARGUMENT", "manage_xref from and to must be valid addresses", null);
+        }
+        int opIndex = ApiError.optInt(op, "operand_index", -1, -1, 15);
+        String refTypeName = ApiError.optStr(op, "ref_type");
+        var refMgr = p.getReferenceManager();
+
+        if ("add".equals(action)) {
+            if (refTypeName == null) {
+                throw new ApiError("INVALID_ARGUMENT", "ref_type is required when manage_xref action is add", null);
+            }
+            RefType rt = parseRefType(refTypeName);
+            Reference created = refMgr.addMemoryReference(fromAddr, toAddr, rt, SourceType.USER_DEFINED, opIndex);
+            if (created == null) {
+                throw new ApiError("EDIT_FAILED", "Could not create reference from " + fromAddr + " to " + toAddr, null);
+            }
+            if (impact != null) {
+                impact.codeOrCfgChangedAddrs.add(fromAddr);
+            }
+            return List.of(Map.of(
+                    "op", "manage_xref",
+                    "action", "remove",
+                    "from", fromAddr.toString(),
+                    "to", toAddr.toString(),
+                    "operand_index", opIndex,
+                    "ref_type", created.getReferenceType().getName()));
+        }
+
+        RefType filterType = refTypeName == null ? null : parseRefType(refTypeName);
+        List<Reference> matched = new ArrayList<>();
+        for (Reference r : refMgr.getReferencesFrom(fromAddr)) {
+            if (!r.getToAddress().equals(toAddr)) continue;
+            if (op.get("operand_index") != null && r.getOperandIndex() != opIndex) continue;
+            if (filterType != null && r.getReferenceType() != filterType) continue;
+            matched.add(r);
+        }
+        if (matched.isEmpty()) {
+            throw new ApiError("NOT_FOUND", "No matching reference from " + fromAddr + " to " + toAddr, null);
+        }
+        List<Map<String, Object>> inv = new ArrayList<>(matched.size());
+        for (Reference r : matched) {
+            refMgr.delete(r);
+            inv.add(Map.of(
+                    "op", "manage_xref",
+                    "action", "add",
+                    "from", r.getFromAddress().toString(),
+                    "to", r.getToAddress().toString(),
+                    "operand_index", r.getOperandIndex(),
+                    "ref_type", r.getReferenceType().getName()));
+        }
+        if (impact != null) {
+            impact.codeOrCfgChangedAddrs.add(fromAddr);
+        }
+        return inv;
+    }
+
+    private List<Map<String, Object>> setEquateOp(Map<String, Object> op) {
+        Program p = ws.program();
+        String addrStr = ApiError.reqStr(op, "address");
+        Address addr = ws.parseAddress(addrStr);
+        if (addr == null) throw new ApiError("INVALID_ARGUMENT", "Invalid address for set_equate: " + addrStr, null);
+        if (op.get("operand_index") == null) {
+            throw new ApiError("INVALID_ARGUMENT", "operand_index must be an integer 0..15", null);
+        }
+        int opIdx = ApiError.optInt(op, "operand_index", -1, 0, 15);
+        String name = ApiError.reqRawStr(op, "name").trim();
+        CodeUnit cu = p.getListing().getCodeUnitAt(addr);
+        if (cu == null) throw new ApiError("NOT_FOUND", "No instruction or data at " + addr, null);
+        if (opIdx >= cu.getNumOperands()) {
+            throw new ApiError("INVALID_ARGUMENT", "operand_index " + opIdx + " out of range for " + addr
+                    + " (operands=" + cu.getNumOperands() + ")", null);
+        }
+        EquateTable eqTable = p.getEquateTable();
+        List<Equate> existingList = List.copyOf(eqTable.getEquates(addr, opIdx));
+        Equate firstOld = existingList.isEmpty() ? null : existingList.getFirst();
+
+        if (name.isEmpty()) {
+            for (Equate eq : existingList) {
+                eq.removeReference(addr, opIdx);
+                if (eq.getReferenceCount() == 0) eqTable.removeEquate(eq.getName());
+            }
+            if (firstOld == null) return List.of();
+            return List.of(Map.of(
+                    "op", "set_equate",
+                    "address", addr.toString(),
+                    "operand_index", opIdx,
+                    "name", firstOld.getName(),
+                    "value", firstOld.getValue()));
+        }
+
+        long eqVal;
+        if (op.get("value") != null) {
+            eqVal = parseFlexibleLong(op.get("value"), "value");
+        } else {
+            Scalar scalar = cu.getScalar(opIdx);
+            if (scalar == null && cu instanceof Instruction ins) {
+                for (Object obj : ins.getOpObjects(opIdx)) {
+                    if (obj instanceof Scalar s) {
+                        scalar = s;
+                        break;
+                    }
+                }
+            }
+            if (scalar == null) {
+                throw new ApiError("INVALID_ARGUMENT",
+                        "Operand " + opIdx + " at " + addr + " has no scalar constant; pass value explicitly", null);
+            }
+            eqVal = scalar.getValue();
+        }
+
+        for (Equate eq : existingList) {
+            eq.removeReference(addr, opIdx);
+            if (eq.getReferenceCount() == 0 && !eq.getName().equals(name)) {
+                eqTable.removeEquate(eq.getName());
+            }
+        }
+        Equate eq = eqTable.getEquate(name);
+        if (eq != null && eq.getValue() != eqVal) {
+            throw new ApiError("INVALID_ARGUMENT",
+                    "Equate '" + name + "' already exists with value 0x" + Long.toHexString(eq.getValue()), null);
+        }
+        if (eq == null) {
+            try {
+                eq = eqTable.createEquate(name, eqVal);
+            } catch (Exception ex) {
+                throw new ApiError("INVALID_ARGUMENT", "Cannot create equate '" + name + "': " + ex.getMessage(), null);
+            }
+        }
+        eq.addReference(addr, opIdx);
+
+        Map<String, Object> inv = new LinkedHashMap<>();
+        inv.put("op", "set_equate");
+        inv.put("address", addr.toString());
+        inv.put("operand_index", opIdx);
+        inv.put("name", firstOld == null ? "" : firstOld.getName());
+        if (firstOld != null) inv.put("value", firstOld.getValue());
+        return List.of(inv);
+    }
+
+    private List<Map<String, Object>> setCustomSignatureOp(
+            Map<String, Object> op, BatchVars vars, ProgramAnalyzer.CommitImpact impact) throws Exception {
+        Program p = ws.program();
+        Function fn = ws.resolveFunction(ApiError.reqStr(op, "target"));
+        DataType retType = parseType(ApiError.reqStr(op, "return_type"));
+        String retStorageSpec = ApiError.optStr(op, "return_storage");
+        VariableStorage retStorage;
+        if ("void".equals(retType.getName()) && retStorageSpec == null) {
+            retStorage = VariableStorage.VOID_STORAGE;
+        } else {
+            if (retStorageSpec == null) {
+                throw new ApiError("INVALID_ARGUMENT", "return_storage is required for non-void return_type", null);
+            }
+            retStorage = parseCustomStorage(p, retStorageSpec);
+        }
+
+        String explicitCc = ApiError.optStr(op, "calling_convention");
+        boolean varargs = ApiError.optBool(op, "varargs", false);
+        String newName = ApiError.optStr(op, "name");
+
+        List<Variable> params = new ArrayList<>();
+        Object rawParams = op.get("params");
+        if (rawParams != null) {
+            if (!(rawParams instanceof List<?> list)) {
+                throw new ApiError("INVALID_ARGUMENT", "params must be an array", null);
+            }
+            for (int i = 0; i < list.size(); i++) {
+                if (!(list.get(i) instanceof Map<?, ?> pm)) {
+                    throw new ApiError("INVALID_ARGUMENT", "params[" + i + "] must be an object", null);
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> pMap = (Map<String, Object>) pm;
+                String pName = ApiError.reqStr(pMap, "name");
+                DataType pType = parseType(ApiError.reqStr(pMap, "type"));
+                VariableStorage pStorage = parseCustomStorage(p, ApiError.reqStr(pMap, "storage"));
+                params.add(new ParameterImpl(pName, pType, pStorage, p, SourceType.USER_DEFINED));
+            }
+        }
+
+        String targetCc;
+        if (explicitCc != null) {
+            List<String> known = new ArrayList<>(p.getFunctionManager().getCallingConventionNames());
+            known.add(Function.DEFAULT_CALLING_CONVENTION_STRING);
+            known.add(Function.UNKNOWN_CALLING_CONVENTION_STRING);
+            if (!known.contains(explicitCc)) {
+                throw new ApiError("INVALID_ARGUMENT", "Unknown calling_convention '" + explicitCc + "'", null);
+            }
+            targetCc = explicitCc;
+        } else if (fn.hasUnknownCallingConventionName()) {
+            targetCc = Function.DEFAULT_CALLING_CONVENTION_STRING;
+        } else {
+            targetCc = null;
+        }
+
+        fn.setCustomVariableStorage(true);
+        ReturnParameterImpl retParam = new ReturnParameterImpl(retType, retStorage, p);
+        fn.updateFunction(targetCc, retParam, params,
+                Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.USER_DEFINED);
+        fn.setVarArgs(varargs);
+        fn.setSignatureSource(SourceType.USER_DEFINED);
+        if (newName != null && !newName.equals(fn.getName())) {
+            fn.setName(newName, SourceType.USER_DEFINED);
+        }
+
+        String fnAddr = fn.getEntryPoint().toString();
+        for (Variable param : params) {
+            vars.declared.computeIfAbsent(fnAddr, k -> new HashSet<>()).add(param.getName());
+            vars.renamed.getOrDefault(fnAddr, new HashMap<>()).remove(param.getName());
+        }
+        if (impact != null) {
+            impact.signatureChangedFuncs.add(fn.getEntryPoint());
+        }
+        return List.of();
+    }
+
+    private List<Map<String, Object>> setUnionFieldOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) throws Exception {
+        Program p = ws.program();
+        Function fn = ws.resolveFunction(ApiError.reqStr(op, "function"));
+        Address opAddr = ws.parseAddress(ApiError.reqStr(op, "address"));
+        if (opAddr == null) {
+            throw new ApiError("INVALID_ARGUMENT", "Invalid address for set_union_field", null);
+        }
+        DataType rawUnion = parseType(ApiError.reqStr(op, "union_type"));
+        Union union = unwrapUnion(rawUnion);
+        if (union == null) {
+            throw new ApiError("INVALID_TYPE", "Type is not a union: " + rawUnion.getPathName(), null);
+        }
+        int ordinal = resolveUnionOrdinal(union, op.get("field"));
+        int explicitSlot = op.get("slot") == null ? Integer.MIN_VALUE : ApiError.optInt(op, "slot", -1, -1, 15);
+
+        ProgramWorkspace.LiveDecompile live = ws.decompileFresh(fn, DECOMPILE_TIMEOUT_SEC);
+        if (!"complete".equals(live.status()) || live.highFunction() == null) {
+            throw new ApiError("EDIT_FAILED", "Could not decompile " + fn.getName() + " for set_union_field", null);
+        }
+        HighFunction hf = live.highFunction();
+        ArrayList<PcodeOp> opsAtAddr = new ArrayList<>();
+        DynamicHash.gatherOpsAtAddress(opsAtAddr, hf, opAddr);
+        if (opsAtAddr.isEmpty()) {
+            throw new ApiError("NOT_FOUND", "No P-code op at " + opAddr + " in " + fn.getName(), null);
+        }
+        DynamicHash chosen = pickDynamicHash(opsAtAddr, hf, explicitSlot);
+        if (chosen == null || chosen.getHash() == 0L) {
+            throw new ApiError("EDIT_FAILED", "Could not compute DynamicHash for op at " + opAddr, null);
+        }
+        HighFunctionDBUtil.writeUnionFacet(
+                fn, union, ordinal, chosen.getAddress(), chosen.getHash(), SourceType.USER_DEFINED);
+        if (impact != null) {
+            impact.dataOrTypeChangedFuncs.add(fn.getEntryPoint());
+        }
+        return List.of();
+    }
+
+    private List<Map<String, Object>> fixCodeUnitOp(
+            Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) throws Exception {
+        Program p = ws.program();
+        String action = ApiError.reqStr(op, "action");
+        switch (action) {
+            case "disassemble" -> {
+                Address addr = ws.parseAddress(ApiError.reqStr(op, "target"));
+                if (addr == null) throw new ApiError("INVALID_ARGUMENT", "Invalid address for disassemble", null);
+                MemoryBlock blk = p.getMemory().getBlock(addr);
+                if (blk == null || !blk.isExecute()) {
+                    throw new ApiError("INVALID_ARGUMENT", "Address " + addr + " is not in executable memory", null);
+                }
+                boolean clearExisting = ApiError.optBool(op, "clear_existing", false);
+                if (clearExisting && p.getListing().getInstructionAt(addr) == null) {
+                    CodeUnit cu = p.getListing().getCodeUnitAt(addr);
+                    Address clearEnd = cu != null ? cu.getMaxAddress() : addr;
+                    p.getListing().clearCodeUnits(addr, clearEnd, false);
+                }
+                DisassembleCommand cmd = new DisassembleCommand(addr, null, true);
+                cmd.enableCodeAnalysis(false);
+                if (!cmd.applyTo(p, TaskMonitor.DUMMY) || p.getListing().getInstructionAt(addr) == null) {
+                    throw new ApiError("EDIT_FAILED", "Failed to disassemble at " + addr
+                            + (cmd.getStatusMsg() != null ? ": " + cmd.getStatusMsg() : ""), null);
+                }
+                if (impact != null) impact.codeOrCfgChangedAddrs.add(addr);
+                return List.of();
+            }
+            case "clear" -> {
+                Address addr = ws.parseAddress(ApiError.reqStr(op, "target"));
+                if (addr == null) throw new ApiError("INVALID_ARGUMENT", "Invalid address for clear", null);
+                long len = ApiError.reqLong(op, "length", null);
+                if (len <= 0 || len > 1_048_576) {
+                    throw new ApiError("INVALID_ARGUMENT", "length must be between 1 and 1048576", null);
+                }
+                Address end = addr.addNoWrap(len - 1L);
+                MemoryBlock blk = p.getMemory().getBlock(addr);
+                if (blk == null || !blk.contains(end)) {
+                    throw new ApiError("INVALID_ARGUMENT", "Clear range extends outside memory block", null);
+                }
+                p.getListing().clearCodeUnits(addr, end, false);
+                if (impact != null) impact.codeOrCfgChangedAddrs.add(addr);
+                return List.of();
+            }
+            case "create_array" -> {
+                Address addr = ws.parseAddress(ApiError.reqStr(op, "target"));
+                if (addr == null) throw new ApiError("INVALID_ARGUMENT", "Invalid address for create_array", null);
+                DataType elem = parseType(ApiError.reqStr(op, "element_type"));
+                int elemLen = elem.getLength();
+                if (elemLen <= 0) {
+                    throw new ApiError("UNSAFE_GLOBAL_TYPE", "Array element_type must have fixed positive size", null);
+                }
+                int count = ApiError.optInt(op, "count", -1, 1, 65_536);
+                if (op.get("count") == null) {
+                    throw new ApiError("INVALID_ARGUMENT", "count must be between 1 and 65536", null);
+                }
+                long totalLen = (long) elemLen * count;
+                Address end = addr.addNoWrap(totalLen - 1L);
+                MemoryBlock blk = p.getMemory().getBlock(addr);
+                if (blk == null || !blk.contains(end) || blk.isExecute()) {
+                    throw new ApiError("UNSAFE_GLOBAL_TYPE", "create_array target must be in non-executable memory", null);
+                }
+                if (p.getListing().getInstructions(new AddressSet(addr, end), true).hasNext()) {
+                    throw new ApiError("UNSAFE_GLOBAL_TYPE", "create_array range contains instructions", null);
+                }
+                boolean allowResize = ApiError.optBool(op, "allow_resize", false);
+                if (!allowResize && p.getListing().getDefinedData(new AddressSet(addr, end), true).hasNext()) {
+                    throw new ApiError("UNSAFE_GLOBAL_TYPE",
+                            "Array overlaps existing defined data; pass allow_resize=true to replace", null);
+                }
+                p.getListing().clearCodeUnits(addr, end, false);
+                CreateArrayCmd cmd = new CreateArrayCmd(addr, count, elem, elemLen);
+                if (!cmd.applyTo(p)) {
+                    throw new ApiError("EDIT_FAILED", "create_array failed: " + cmd.getStatusMsg(), null);
+                }
+                if (impact != null) {
+                    Map<String, Function> refs = new LinkedHashMap<>();
+                    addReferencingFunctions(p, addr, end, refs, MAX_AUTO_GLOBAL_REFS);
+                    for (Function rf : refs.values()) impact.dataOrTypeChangedFuncs.add(rf.getEntryPoint());
+                }
+                return List.of();
+            }
+            case "set_function_body" -> {
+                Function fn = ws.resolveFunction(ApiError.reqStr(op, "target"));
+                List<Map<String, Object>> ranges = ApiError.reqMapList(op, "ranges", 64);
+                AddressSet body = new AddressSet();
+                for (Map<String, Object> r : ranges) {
+                    Address start = ws.parseAddress(ApiError.reqStr(r, "start"));
+                    Address end = ws.parseAddress(ApiError.reqStr(r, "end"));
+                    if (start == null || end == null || start.compareTo(end) > 0) {
+                        throw new ApiError("INVALID_ARGUMENT", "Invalid address range in set_function_body", null);
+                    }
+                    MemoryBlock blk = p.getMemory().getBlock(start);
+                    if (blk == null || !blk.contains(end) || !blk.isExecute()) {
+                        throw new ApiError("INVALID_ARGUMENT",
+                                "Function body range [" + start + ".." + end + "] must be in executable memory", null);
+                    }
+                    body.addRange(start, end);
+                }
+                if (!body.contains(fn.getEntryPoint())) {
+                    throw new ApiError("INVALID_ARGUMENT",
+                            "Function body must contain entry point " + fn.getEntryPoint(), null);
+                }
+                fn.setBody(body);
+                if (impact != null) impact.codeOrCfgChangedAddrs.add(fn.getEntryPoint());
+                return List.of();
+            }
+            default -> throw new ApiError("INVALID_ARGUMENT",
+                    "fix_code_unit action must be disassemble, clear, create_array, or set_function_body", null);
+        }
+    }
+
+    private static RefType parseRefType(String raw) {
+        return switch (raw.toUpperCase(Locale.ROOT)) {
+            case "UNCONDITIONAL_CALL" -> RefType.UNCONDITIONAL_CALL;
+            case "COMPUTED_CALL" -> RefType.COMPUTED_CALL;
+            case "CONDITIONAL_CALL" -> RefType.CONDITIONAL_CALL;
+            case "UNCONDITIONAL_JUMP" -> RefType.UNCONDITIONAL_JUMP;
+            case "COMPUTED_JUMP" -> RefType.COMPUTED_JUMP;
+            case "CONDITIONAL_JUMP" -> RefType.CONDITIONAL_JUMP;
+            case "CALL_OVERRIDE_UNCONDITIONAL" -> RefType.CALL_OVERRIDE_UNCONDITIONAL;
+            case "JUMP_OVERRIDE_UNCONDITIONAL" -> RefType.JUMP_OVERRIDE_UNCONDITIONAL;
+            case "DATA" -> RefType.DATA;
+            case "DATA_IND" -> RefType.DATA_IND;
+            case "READ" -> RefType.READ;
+            case "WRITE" -> RefType.WRITE;
+            case "READ_WRITE" -> RefType.READ_WRITE;
+            case "PARAM" -> RefType.PARAM;
+            case "THUNK" -> RefType.THUNK;
+            case "EXTERNAL_REF" -> RefType.EXTERNAL_REF;
+            case "FALL_THROUGH" -> RefType.FALL_THROUGH;
+            case "TERMINATOR" -> RefType.TERMINATOR;
+            default -> throw new ApiError("INVALID_ARGUMENT", "Unsupported ref_type: " + raw, null);
+        };
+    }
+
+    private static long parseFlexibleLong(Object raw, String key) {
+        if (raw instanceof Number n) {
+            double d = n.doubleValue();
+            if (!Double.isFinite(d) || Math.rint(d) != d) {
+                throw new ApiError("INVALID_ARGUMENT", key + " must be an integer", null);
+            }
+            return raw instanceof BigInteger bi ? bi.longValue() : n.longValue();
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            String text = s.trim();
+            try {
+                if (text.startsWith("0x") || text.startsWith("0X")) {
+                    return Long.parseUnsignedLong(text.substring(2), 16);
+                }
+                return Long.parseLong(text, 10);
+            } catch (NumberFormatException ex) {
+                throw new ApiError("INVALID_ARGUMENT", key + " has invalid integer: " + text, null);
+            }
+        }
+        throw new ApiError("INVALID_ARGUMENT", key + " must be an integer or hex string", null);
+    }
+
+    private static VariableStorage parseCustomStorage(Program p, String spec) throws Exception {
+        String trimmed = spec.trim();
+        Register reg = p.getRegister(trimmed);
+        if (reg == null) reg = p.getRegister(trimmed.toUpperCase(Locale.ROOT));
+        if (reg != null) {
+            return new VariableStorage(p, reg);
+        }
+        VariableStorage storage = VariableStorage.deserialize(p, trimmed);
+        if (storage == null || storage.isBadStorage() || !storage.isValid()) {
+            throw new ApiError("INVALID_ARGUMENT", "Invalid VariableStorage specification: " + spec, null);
+        }
+        return storage;
+    }
+
+    private static Union unwrapUnion(DataType dt) {
+        DataType cur = dt;
+        for (int i = 0; i < 8 && cur != null; i++) {
+            if (cur instanceof Union u) return u;
+            if (cur instanceof Pointer ptr) cur = ptr.getDataType();
+            else if (cur instanceof TypeDef td) cur = td.getBaseDataType();
+            else break;
+        }
+        return null;
+    }
+
+    private static int resolveUnionOrdinal(Union union, Object rawField) {
+        int count = union.getNumComponents();
+        if (rawField instanceof Number n) {
+            int ord = n.intValue();
+            if (ord < 0 || ord >= count) {
+                throw new ApiError("INVALID_ARGUMENT", "Union field ordinal out of range: " + ord, null);
+            }
+            return ord;
+        }
+        if (rawField instanceof String s && !s.isBlank()) {
+            String target = s.trim();
+            for (var comp : union.getComponents()) {
+                if (target.equals(comp.getFieldName()) || target.equals(comp.getDefaultFieldName())) {
+                    return comp.getOrdinal();
+                }
+            }
+            throw new ApiError("INVALID_ARGUMENT", "Union '" + union.getName() + "' has no field named '" + target + "'", null);
+        }
+        throw new ApiError("INVALID_ARGUMENT", "field must be a union field name or integer ordinal", null);
+    }
+
+    private static DynamicHash pickDynamicHash(List<PcodeOp> opsAtAddr, HighFunction hf, int explicitSlot) {
+        if (explicitSlot != Integer.MIN_VALUE) {
+            for (PcodeOp pcodeOp : opsAtAddr) {
+                if (explicitSlot >= -1 && explicitSlot < pcodeOp.getNumInputs()) {
+                    DynamicHash dh = new DynamicHash(pcodeOp, explicitSlot, hf);
+                    if (dh.getHash() != 0L) return dh;
+                }
+            }
+            return null;
+        }
+        for (PcodeOp pcodeOp : opsAtAddr) {
+            int opcode = pcodeOp.getOpcode();
+            if (opcode == PcodeOp.PTRSUB || opcode == PcodeOp.PTRADD || opcode == PcodeOp.LOAD || opcode == PcodeOp.STORE) {
+                for (int slot = 0; slot < pcodeOp.getNumInputs(); slot++) {
+                    if (pcodeOp.getInput(slot) != null && !pcodeOp.getInput(slot).isConstant()) {
+                        DynamicHash dh = new DynamicHash(pcodeOp, slot, hf);
+                        if (dh.getHash() != 0L) return dh;
+                    }
+                }
+            }
+        }
+        for (PcodeOp pcodeOp : opsAtAddr) {
+            for (int slot = -1; slot < pcodeOp.getNumInputs(); slot++) {
+                DynamicHash dh = new DynamicHash(pcodeOp, slot, hf);
+                if (dh.getHash() != 0L) return dh;
+            }
+        }
+        return null;
+    }
+
+    private static DataType unwrapStructPointer(DataType dt) {
+        DataType cur = dt;
+        for (int i = 0; i < 8 && cur != null; i++) {
+            if (cur instanceof Pointer ptr) cur = ptr.getDataType();
+            else if (cur instanceof TypeDef td) cur = td.getBaseDataType();
+            else break;
+        }
+        return cur instanceof Structure ? cur : null;
+    }
+
+    private static Map<String, Function> findFunctionsReferencingTypes(
+            Program p, Set<String> targetTypePaths, int maxFuncs) {
+        if (targetTypePaths == null || targetTypePaths.isEmpty()) return Map.of();
+        Map<String, Function> out = new LinkedHashMap<>();
+        FunctionIterator it = p.getFunctionManager().getFunctions(true);
+        while (it.hasNext() && out.size() < maxFuncs) {
+            Function fn = it.next();
+            if (InspectService.isExternalFunction(p, fn)) continue;
+            if (typeMatchesSet(fn.getReturnType(), targetTypePaths)) {
+                out.put(fn.getEntryPoint().toString(), fn);
+                continue;
+            }
+            for (Variable v : fn.getAllVariables()) {
+                if (typeMatchesSet(v.getDataType(), targetTypePaths)) {
+                    out.put(fn.getEntryPoint().toString(), fn);
+                    break;
+                }
+            }
+        }
+        DataIterator dIt = p.getListing().getDefinedData(true);
+        while (dIt.hasNext() && out.size() < maxFuncs) {
+            Data d = dIt.next();
+            if (typeMatchesSet(d.getDataType(), targetTypePaths)) {
+                addReferencingFunctions(p, d.getAddress(), d.getMaxAddress(), out, maxFuncs - out.size());
+            }
+        }
+        return out;
+    }
+
+    private static boolean typeMatchesSet(DataType dt, Set<String> paths) {
+        DataType cur = dt;
+        for (int i = 0; i < 8 && cur != null; i++) {
+            if (paths.contains(cur.getPathName())) return true;
+            if (cur instanceof Pointer ptr) cur = ptr.getDataType();
+            else if (cur instanceof Array arr) cur = arr.getDataType();
+            else if (cur instanceof TypeDef td) cur = td.getBaseDataType();
+            else break;
+        }
+        return false;
     }
 
     /** Records where each variable named by the batch lives, before any edit can rename it. */
@@ -1281,6 +2445,7 @@ final class EditService {
         final Set<String> pendingCreatedAddrs = new LinkedHashSet<>();
         final Map<String, String> pendingCreatedNames = new HashMap<>();
         final Map<String, Address> globalAliases = new HashMap<>();
+        final Set<Address> propagationCandidateAddrs = new LinkedHashSet<>();
     }
 
     /**

@@ -4,7 +4,11 @@ import generic.jar.ResourceFile;
 import ghidra.app.cmd.function.ApplyFunctionDataTypesCmd;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
+import ghidra.app.plugin.core.analysis.ConstantPropagationAnalyzer;
 import ghidra.app.plugin.core.analysis.DecompilerFunctionAnalyzer;
+import ghidra.app.plugin.core.analysis.DecompilerSwitchAnalyzer;
+import ghidra.app.plugin.core.analysis.FindNoReturnFunctionsAnalyzer;
+import ghidra.app.plugin.core.analysis.X86Analyzer;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.script.GhidraScriptProvider;
 import ghidra.app.script.GhidraScriptUtil;
@@ -18,8 +22,13 @@ import ghidra.base.project.GhidraProject;
 import ghidra.feature.fid.db.FidFile;
 import ghidra.feature.fid.db.FidFileManager;
 import ghidra.framework.options.Options;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.FileDataTypeManager;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.util.GhidraProgramUtilities;
@@ -35,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -42,12 +52,33 @@ import java.util.Set;
 final class ProgramAnalyzer {
     static final String ANALYSIS_VERSION = "2";
     static final int DECOMPILE_TIMEOUT_SEC = 120;
+    static final int MAX_REANALYSIS_EXTRA_FUNCS = 16;
     private static final int ANALYZER_DECOMPILER_TIMEOUT_SEC = 180;
     private static final String RTTI_SCRIPT = "RecoverClassesFromRTTIScript.java";
     private static final String LINUX_SYSCALL_SCRIPT = "ResolveX86orX64LinuxSyscallsScript.java";
     private static volatile boolean bundleHostAcquired;
 
     private ProgramAnalyzer() {}
+
+    /** Tracks which functions or addresses changed during a commit so post-edit analysis stays scoped. */
+    static final class CommitImpact {
+        final Set<Address> signatureChangedFuncs = new LinkedHashSet<>();
+        final Set<Address> noReturnToggledFuncs = new LinkedHashSet<>();
+        final Set<Address> flagsChangedFuncs = new LinkedHashSet<>();
+        final Set<Address> codeOrCfgChangedAddrs = new LinkedHashSet<>();
+        final Set<Address> dataOrTypeChangedFuncs = new LinkedHashSet<>();
+
+        boolean isEmpty() {
+            return signatureChangedFuncs.isEmpty()
+                    && noReturnToggledFuncs.isEmpty()
+                    && flagsChangedFuncs.isEmpty()
+                    && codeOrCfgChangedAddrs.isEmpty()
+                    && dataOrTypeChangedFuncs.isEmpty();
+        }
+    }
+
+    /** Analyzer passes executed after a commit together with extra caller/referencing functions whose state changed. */
+    record ReanalysisResult(List<String> passes, Set<Function> impactedFunctions) {}
 
     /** Optional external Ghidra assets attached at import/analysis time and hashed into the cache key. */
     record ExternalAssets(List<Path> gdtFiles, List<Path> fidbFiles, List<Path> libraryPaths) {
@@ -161,6 +192,158 @@ final class ProgramAnalyzer {
         opts.setMaxJumpTableEntries(4096);
         opts.setMaxPayloadMBytes(200);
         return opts;
+    }
+
+    /**
+     * Runs targeted analyzer passes inside the caller's open transaction for the impacted slice of a commit.
+     * Callers and newly fixed functions are returned so the commit records every propagated pseudocode diff.
+     */
+    static ReanalysisResult reanalyzeAfterCommit(Program program, CommitImpact impact) {
+        if (impact == null || impact.isEmpty()) {
+            return new ReanalysisResult(List.of(), Set.of());
+        }
+        Options analysisOpts = program.getOptions(Program.ANALYSIS_PROPERTIES);
+        FunctionManager fm = program.getFunctionManager();
+        Set<Function> impacted = new LinkedHashSet<>();
+        Set<String> passes = new LinkedHashSet<>();
+
+        AddressSet codeSet = new AddressSet();
+        for (Address addr : impact.codeOrCfgChangedAddrs) {
+            Function fn = fm.getFunctionContaining(addr);
+            if (fn != null) {
+                codeSet.add(fn.getBody());
+                impacted.add(fn);
+            } else {
+                codeSet.addRange(addr, addr);
+            }
+        }
+        if (!codeSet.isEmpty()) {
+            if (runConstantPropagationPass(program, analysisOpts, codeSet)) {
+                passes.add("constant_propagation");
+            }
+            if (runSwitchAnalysisPass(program, analysisOpts, codeSet)) {
+                passes.add("decompiler_switch");
+            }
+        }
+
+        if (!impact.noReturnToggledFuncs.isEmpty()) {
+            AddressSet nrSet = new AddressSet();
+            int callersAdded = 0;
+            for (Address fnAddr : impact.noReturnToggledFuncs) {
+                Function fn = fm.getFunctionAt(fnAddr);
+                if (fn == null) continue;
+                nrSet.add(fn.getBody());
+                impacted.add(fn);
+                for (Function caller : fn.getCallingFunctions(TaskMonitor.DUMMY)) {
+                    if (callersAdded >= MAX_REANALYSIS_EXTRA_FUNCS) break;
+                    nrSet.add(caller.getBody());
+                    if (impacted.add(caller)) callersAdded++;
+                }
+            }
+            if (!nrSet.isEmpty() && runNoReturnPass(program, analysisOpts, nrSet)) {
+                passes.add("noreturn_propagation");
+            }
+        }
+
+        if (!impact.dataOrTypeChangedFuncs.isEmpty()) {
+            AddressSet dataSet = new AddressSet();
+            int added = 0;
+            for (Address fnAddr : impact.dataOrTypeChangedFuncs) {
+                if (added >= MAX_REANALYSIS_EXTRA_FUNCS) break;
+                Function fn = fm.getFunctionAt(fnAddr);
+                if (fn == null) fn = fm.getFunctionContaining(fnAddr);
+                if (fn == null) continue;
+                impacted.add(fn);
+                if (!codeSet.contains(fn.getBody())) {
+                    dataSet.add(fn.getBody());
+                    added++;
+                }
+            }
+            if (!dataSet.isEmpty() && runConstantPropagationPass(program, analysisOpts, dataSet)) {
+                passes.add("constant_propagation");
+            }
+        }
+
+        AddressSet paramIdSet = new AddressSet();
+        Set<Address> callerTargets = new LinkedHashSet<>();
+        callerTargets.addAll(impact.signatureChangedFuncs);
+        callerTargets.addAll(impact.flagsChangedFuncs);
+        callerTargets.addAll(impact.noReturnToggledFuncs);
+        int paramCallers = 0;
+        for (Address targetAddr : callerTargets) {
+            if (paramCallers >= MAX_REANALYSIS_EXTRA_FUNCS) break;
+            Function targetFn = fm.getFunctionAt(targetAddr);
+            if (targetFn == null) continue;
+            for (Function caller : targetFn.getCallingFunctions(TaskMonitor.DUMMY)) {
+                if (paramCallers >= MAX_REANALYSIS_EXTRA_FUNCS) break;
+                paramIdSet.add(caller.getBody());
+                if (impacted.add(caller)) paramCallers++;
+            }
+        }
+        for (Address addr : impact.codeOrCfgChangedAddrs) {
+            Function fn = fm.getFunctionContaining(addr);
+            if (fn != null) {
+                paramIdSet.add(fn.getBody());
+                impacted.add(fn);
+            }
+        }
+        if (!paramIdSet.isEmpty() && runScopedParamIdPass(program, analysisOpts, paramIdSet)) {
+            passes.add("decompiler_param_id");
+        }
+
+        return new ReanalysisResult(List.copyOf(passes), impacted);
+    }
+
+    private static boolean runConstantPropagationPass(Program program, Options analysisOpts, AddressSetView set) {
+        try {
+            ConstantPropagationAnalyzer analyzer = program.getLanguageID().getIdAsString().startsWith("x86:")
+                    ? new X86Analyzer()
+                    : new ConstantPropagationAnalyzer();
+            if (!analyzer.canAnalyze(program)) return false;
+            analyzer.optionsChanged(analysisOpts.getOptions(analyzer.getName()), program);
+            analyzer.added(program, set, TaskMonitor.DUMMY, new MessageLog());
+            return true;
+        } catch (Exception ex) {
+            Msg.warn(ProgramAnalyzer.class, "Scoped constant propagation pass failed: " + ex.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean runSwitchAnalysisPass(Program program, Options analysisOpts, AddressSetView set) {
+        try {
+            DecompilerSwitchAnalyzer analyzer = new DecompilerSwitchAnalyzer();
+            if (!analyzer.canAnalyze(program)) return false;
+            analyzer.optionsChanged(analysisOpts.getOptions("Decompiler Switch Analysis"), program);
+            analyzer.added(program, set, TaskMonitor.DUMMY, new MessageLog());
+            return true;
+        } catch (Exception ex) {
+            Msg.warn(ProgramAnalyzer.class, "Scoped switch analysis pass failed: " + ex.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean runNoReturnPass(Program program, Options analysisOpts, AddressSetView set) {
+        try {
+            FindNoReturnFunctionsAnalyzer analyzer = new FindNoReturnFunctionsAnalyzer();
+            analyzer.optionsChanged(analysisOpts.getOptions(analyzer.getName()), program);
+            analyzer.added(program, set, TaskMonitor.DUMMY, new MessageLog());
+            return true;
+        } catch (Exception ex) {
+            Msg.warn(ProgramAnalyzer.class, "Scoped noreturn pass failed: " + ex.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean runScopedParamIdPass(Program program, Options analysisOpts, AddressSetView set) {
+        try {
+            DecompilerFunctionAnalyzer analyzer = new DecompilerFunctionAnalyzer();
+            analyzer.optionsChanged(analysisOpts.getOptions("Decompiler Parameter ID"), program);
+            analyzer.added(program, set, TaskMonitor.DUMMY, new MessageLog());
+            return true;
+        } catch (Exception ex) {
+            Msg.warn(ProgramAnalyzer.class, "Scoped Decompiler Parameter ID pass failed: " + ex.getMessage());
+            return false;
+        }
     }
 
     private static void attachFidbs(List<Path> fidbFiles) {

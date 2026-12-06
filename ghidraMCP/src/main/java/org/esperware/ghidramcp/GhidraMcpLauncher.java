@@ -219,6 +219,7 @@ public final class GhidraMcpLauncher implements GhidraLaunchable {
                 "arch", ws.program().getLanguageID().getIdAsString()));
         store.recover(ws.savedVersion(), ws::saveVersion);
         ws.versionPublished();
+        ws.ensureSnapshot(store.currentVersion());
     }
 
     private static Filter accessFilter(Config cfg) {

@@ -1,7 +1,15 @@
 package org.esperware.ghidramcp;
 
 import com.google.gson.Gson;
+import ghidra.app.decompiler.ClangLine;
+import ghidra.app.decompiler.ClangToken;
+import ghidra.app.decompiler.ClangTokenGroup;
+import ghidra.app.decompiler.component.DecompilerUtils;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.block.BasicBlockModel;
+import ghidra.program.model.block.CodeBlock;
+import ghidra.program.model.block.CodeBlockIterator;
+import ghidra.program.model.block.CodeBlockReference;
 import ghidra.program.model.data.Array;
 import ghidra.program.model.data.BuiltInDataTypeManager;
 import ghidra.program.model.data.Composite;
@@ -11,15 +19,28 @@ import ghidra.program.model.data.Pointer;
 import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.data.Union;
+import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.Bookmark;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
+import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.StackFrame;
+import ghidra.program.model.listing.Variable;
 import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.HighSymbol;
+import ghidra.program.model.pcode.HighVariable;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.PcodeOpAST;
+import ghidra.program.model.pcode.SequenceNumber;
+import ghidra.program.model.pcode.Varnode;
+import ghidra.program.model.symbol.Equate;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
@@ -34,20 +55,29 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-/** Thread-safe read-only query service backing all 9 read MCP tools and WebUI inspection endpoints. */
+/** Thread-safe read-only query service backing all 13 read MCP tools and WebUI inspection endpoints. */
 final class InspectService {
     private static final int DECOMPILE_TIMEOUT_SEC = ProgramAnalyzer.DECOMPILE_TIMEOUT_SEC;
     private static final int SEARCH_DECOMPILE_TIMEOUT_SEC = 2;
     private static final long PSEUDOCODE_SEARCH_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(3);
+    private static final long ISSUE_SCAN_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(4);
     private static final int PSEUDOCODE_SLICE_CHARS = 24_000;
     private static final int MAX_LIST_LIMIT = 200;
     private static final int MAX_MEMORY_BYTES = 4096;
     private static final int TYPE_COMPONENTS_CAP = 100;
+    private static final int MAX_PCODE_OPS = 500;
+    private static final int MAX_CFG_BLOCKS = 500;
+    private static final Pattern WARNING_COMMENT_PATTERN = Pattern.compile("/\\*\\s*WARNING:\\s*(.*?)\\s*\\*/", Pattern.DOTALL);
 
     private final ProgramWorkspace ws;
     private final VersionStore store;
@@ -302,11 +332,53 @@ final class InspectService {
         String target = ApiError.reqStr(args, "target");
         boolean includeVars = ApiError.optBool(args, "include_vars", true);
         int offset = ApiError.optInt(args, "offset", 0, 0, Integer.MAX_VALUE);
+        boolean includeWarnings = ApiError.optBool(args, "include_warnings", false);
+        boolean includeLineMap = ApiError.optBool(args, "include_line_map", false);
+        String includePcode = ApiError.optStr(args, "include_pcode");
+        if (includePcode == null) includePcode = "none";
+        if (!List.of("none", "high", "raw").contains(includePcode)) {
+            throw new ApiError("INVALID_ARGUMENT", "include_pcode must be none, high, or raw", null);
+        }
+        String style = ApiError.optStr(args, "simplification_style");
+        if (style == null) style = "decompile";
+        if (!List.of("decompile", "firstpass", "normalize").contains(style)) {
+            throw new ApiError("INVALID_ARGUMENT", "simplification_style must be decompile, firstpass, or normalize", null);
+        }
+        final String pcodeMode = includePcode;
+        final String simpStyle = style;
 
         return ws.withReadLock(() -> {
+            Program p = ws.program();
             Function fn = ws.resolveFunction(target);
-            ProgramWorkspace.CachedDecompile res = ws.decompileCached(fn, DECOMPILE_TIMEOUT_SEC);
-            String fullCode = res.code() == null ? "" : res.code();
+            boolean needDetailed = !"decompile".equals(simpStyle) || includeLineMap || "high".equals(pcodeMode);
+
+            String status;
+            String rawCode;
+            String error;
+            List<Map<String, Object>> variables;
+            List<Map<String, Object>> globals;
+            HighFunction highFunction = null;
+            ClangTokenGroup markup = null;
+
+            if (needDetailed) {
+                ProgramWorkspace.DetailedDecompile det = ws.decompileDetailed(fn, DECOMPILE_TIMEOUT_SEC, simpStyle);
+                status = det.status();
+                rawCode = det.code();
+                error = det.error();
+                variables = det.variables();
+                globals = det.globals();
+                highFunction = det.highFunction();
+                markup = det.markup();
+            } else {
+                ProgramWorkspace.CachedDecompile cached = ws.decompileCached(fn, DECOMPILE_TIMEOUT_SEC);
+                status = cached.status();
+                rawCode = cached.code();
+                error = cached.error();
+                variables = cached.variables();
+                globals = cached.globals();
+            }
+
+            String fullCode = rawCode == null ? "" : rawCode;
             if (offset > 0 && offset >= fullCode.length()) {
                 throw new ApiError("INVALID_ARGUMENT", "offset " + offset + " is past the end of the pseudocode ("
                         + fullCode.length() + " characters). Use next_offset from the previous call, or 0", null);
@@ -323,17 +395,536 @@ final class InspectService {
                     "name", fn.getName(),
                     "signature", fn.getPrototypeString(false, true),
                     "comment", fn.getComment() == null ? "" : fn.getComment()));
-            out.put("decompile_status", res.status());
-            if (res.error() != null) out.put("decompile_error", res.error());
+            out.put("decompile_status", status);
+            if (!"decompile".equals(simpStyle)) out.put("simplification_style", simpStyle);
+            if (error != null) out.put("decompile_error", error);
             out.put("pseudocode", fullCode.substring(start, end));
             out.put("truncated", truncated);
             if (truncated) out.put("next_offset", end);
             if (includeVars) {
-                out.put("variables", res.variables());
-                out.put("globals", res.globals());
+                out.put("variables", variables);
+                out.put("globals", globals);
+            }
+            if (includeWarnings) {
+                out.put("warnings", extractDecompileWarnings(p, fn, status, fullCode));
+            }
+            if (includeLineMap && markup != null) {
+                out.put("line_map", buildLineMap(markup));
+            }
+            if ("high".equals(pcodeMode) && highFunction != null) {
+                boolean[] pcodeTruncated = {false};
+                out.put("pcode", extractHighPcode(p, highFunction, pcodeTruncated));
+                out.put("pcode_truncated", pcodeTruncated[0]);
+            } else if ("raw".equals(pcodeMode)) {
+                boolean[] pcodeTruncated = {false};
+                out.put("pcode", extractRawPcode(p, fn, pcodeTruncated));
+                out.put("pcode_truncated", pcodeTruncated[0]);
             }
             return out;
         });
+    }
+
+    Map<String, Object> getCfg(Map<String, Object> args) throws Exception {
+        String target = ApiError.reqStr(args, "target");
+        boolean includeInstructions = ApiError.optBool(args, "include_instructions", false);
+
+        return ws.withReadLock(() -> {
+            Program p = ws.program();
+            Function fn = ws.resolveFunction(target);
+            Map<String, Object> fnMeta = new LinkedHashMap<>();
+            fnMeta.put("address", fn.getEntryPoint().toString());
+            fnMeta.put("name", fn.getName());
+            fnMeta.put("signature", fn.getPrototypeString(false, true));
+            fnMeta.put("is_noreturn", fn.hasNoReturn());
+            fnMeta.put("is_inline", fn.isInline());
+            fnMeta.put("is_thunk", fn.isThunk());
+            fnMeta.put("call_fixup", fn.getCallFixup() == null ? "" : fn.getCallFixup());
+            fnMeta.put("custom_storage", fn.hasCustomVariableStorage());
+
+            BasicBlockModel bbm = new BasicBlockModel(p);
+            CodeBlockIterator cbi = bbm.getCodeBlocksContaining(fn.getBody(), TaskMonitor.DUMMY);
+            List<Map<String, Object>> blocks = new ArrayList<>();
+            while (cbi.hasNext() && blocks.size() < MAX_CFG_BLOCKS) {
+                CodeBlock cb = cbi.next();
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("start", cb.getFirstStartAddress().toString());
+                row.put("min_address", cb.getMinAddress().toString());
+                row.put("max_address", cb.getMaxAddress().toString());
+                row.put("size", cb.getNumAddresses());
+                row.put("flow_type", cb.getFlowType().toString());
+
+                int instrCount = 0;
+                List<Map<String, Object>> instrRows = includeInstructions ? new ArrayList<>() : null;
+                InstructionIterator insIt = p.getListing().getInstructions(cb, true);
+                while (insIt.hasNext()) {
+                    Instruction ins = insIt.next();
+                    instrCount++;
+                    if (instrRows != null && instrRows.size() < 200) {
+                        String mn = ins.getMnemonicString();
+                        String full = ins.toString();
+                        String operands = full.length() > mn.length() ? full.substring(mn.length()).trim() : "";
+                        instrRows.add(Map.of(
+                                "address", ins.getAddress().toString(),
+                                "mnemonic", mn,
+                                "operands", operands));
+                    }
+                }
+                row.put("instruction_count", instrCount);
+                if (instrRows != null) row.put("instructions", instrRows);
+
+                List<Map<String, Object>> succs = new ArrayList<>();
+                var destIt = cb.getDestinations(TaskMonitor.DUMMY);
+                while (destIt.hasNext()) {
+                    CodeBlockReference ref = destIt.next();
+                    Map<String, Object> edge = new LinkedHashMap<>();
+                    CodeBlock destBlk = ref.getDestinationBlock();
+                    edge.put("target_block", destBlk != null
+                            ? destBlk.getFirstStartAddress().toString()
+                            : ref.getDestinationAddress().toString());
+                    edge.put("target_address", ref.getDestinationAddress().toString());
+                    edge.put("from_address", ref.getSourceAddress().toString());
+                    edge.put("flow_type", ref.getFlowType().toString());
+                    succs.add(edge);
+                }
+                row.put("successors", succs);
+
+                List<Map<String, Object>> preds = new ArrayList<>();
+                var srcIt = cb.getSources(TaskMonitor.DUMMY);
+                while (srcIt.hasNext()) {
+                    CodeBlockReference ref = srcIt.next();
+                    Map<String, Object> edge = new LinkedHashMap<>();
+                    CodeBlock srcBlk = ref.getSourceBlock();
+                    edge.put("source_block", srcBlk != null
+                            ? srcBlk.getFirstStartAddress().toString()
+                            : ref.getSourceAddress().toString());
+                    edge.put("source_address", ref.getSourceAddress().toString());
+                    edge.put("to_address", ref.getDestinationAddress().toString());
+                    edge.put("flow_type", ref.getFlowType().toString());
+                    preds.add(edge);
+                }
+                row.put("predecessors", preds);
+                blocks.add(row);
+            }
+            boolean truncated = cbi.hasNext();
+
+            StackFrame sf = fn.getStackFrame();
+            Map<String, Object> frameInfo = new LinkedHashMap<>();
+            frameInfo.put("frame_size", sf.getFrameSize());
+            frameInfo.put("local_size", sf.getLocalSize());
+            frameInfo.put("parameter_size", sf.getParameterSize());
+            frameInfo.put("parameter_offset", sf.getParameterOffset());
+            frameInfo.put("return_address_offset", sf.getReturnAddressOffset());
+            frameInfo.put("grows_negative", sf.growsNegative());
+            List<Map<String, Object>> stackVars = new ArrayList<>();
+            for (Variable v : sf.getStackVariables()) {
+                Map<String, Object> sv = new LinkedHashMap<>();
+                sv.put("name", v.getName());
+                sv.put("offset", v.getStackOffset());
+                sv.put("size", v.getLength());
+                sv.put("data_type", v.getDataType().getDisplayName());
+                sv.put("is_parameter", v instanceof Parameter);
+                stackVars.add(sv);
+            }
+            frameInfo.put("stack_variables", stackVars);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("version", store.currentVersion());
+            out.put("function", fnMeta);
+            out.put("block_count", blocks.size());
+            out.put("blocks_truncated", truncated);
+            out.put("blocks", blocks);
+            out.put("stack_frame", frameInfo);
+            return out;
+        });
+    }
+
+    Map<String, Object> listIssues(Map<String, Object> args) throws Exception {
+        String kind = ApiError.optStr(args, "kind");
+        if (kind == null) kind = "all";
+        if (!List.of("bookmarks", "decompile", "all").contains(kind)) {
+            throw new ApiError("INVALID_ARGUMENT", "kind must be bookmarks, decompile, or all", null);
+        }
+        String category = ApiError.optStr(args, "category");
+        String foldedCategory = category == null ? null : category.toLowerCase(Locale.ROOT);
+        int limit = ApiError.optInt(args, "limit", 50, 1, MAX_LIST_LIMIT);
+        OffsetCursor cursor = ApiError.decodeCursor(gson, args == null ? null : args.get("cursor"), OffsetCursor.class);
+        int start = cursor == null ? 0 : Math.max(0, cursor.offset());
+        final String finalKind = kind;
+
+        return ws.withReadLock(() -> {
+            Program p = ws.program();
+            List<Map<String, Object>> issues = new ArrayList<>();
+
+            if ("bookmarks".equals(finalKind) || "all".equals(finalKind)) {
+                Iterator<Bookmark> it = p.getBookmarkManager().getBookmarksIterator();
+                while (it.hasNext()) {
+                    Bookmark b = it.next();
+                    String type = b.getTypeString() == null ? "" : b.getTypeString();
+                    String cat = b.getCategory() == null ? "" : b.getCategory();
+                    if (foldedCategory != null
+                            && !cat.toLowerCase(Locale.ROOT).contains(foldedCategory)
+                            && !type.toLowerCase(Locale.ROOT).contains(foldedCategory)) {
+                        continue;
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("source", "bookmark");
+                    row.put("type", type);
+                    row.put("category", cat);
+                    row.put("address", b.getAddress().toString());
+                    row.put("comment", b.getComment() == null ? "" : b.getComment());
+                    Function fn = p.getFunctionManager().getFunctionContaining(b.getAddress());
+                    if (fn != null) {
+                        row.put("function", fn.getName());
+                        row.put("function_address", fn.getEntryPoint().toString());
+                    }
+                    issues.add(row);
+                }
+            }
+
+            boolean decompileComplete = true;
+            int scannedFunctions = 0;
+            if ("decompile".equals(finalKind) || "all".equals(finalKind)) {
+                long deadline = System.nanoTime() + ISSUE_SCAN_BUDGET_NANOS;
+                FunctionIterator fnIt = p.getFunctionManager().getFunctions(true);
+                while (fnIt.hasNext()) {
+                    Function fn = fnIt.next();
+                    if (isExternalFunction(p, fn)) continue;
+                    if (System.nanoTime() >= deadline) {
+                        decompileComplete = false;
+                        break;
+                    }
+                    ProgramWorkspace.CachedDecompile res = ws.decompileCached(fn, SEARCH_DECOMPILE_TIMEOUT_SEC, deadline);
+                    if (res == null) {
+                        decompileComplete = false;
+                        break;
+                    }
+                    scannedFunctions++;
+                    List<String> warnings = extractDecompileWarnings(p, fn, res.status(), res.code());
+                    if (warnings.isEmpty()) continue;
+                    String issueCat = classifyIssueCategory(res.status(), warnings);
+                    if (foldedCategory != null && !issueCat.toLowerCase(Locale.ROOT).contains(foldedCategory)) {
+                        boolean anyMatch = false;
+                        for (String w : warnings) {
+                            if (w.toLowerCase(Locale.ROOT).contains(foldedCategory)) {
+                                anyMatch = true;
+                                break;
+                            }
+                        }
+                        if (!anyMatch) continue;
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("source", "decompile");
+                    row.put("category", issueCat);
+                    row.put("function", fn.getName());
+                    row.put("function_address", fn.getEntryPoint().toString());
+                    row.put("address", fn.getEntryPoint().toString());
+                    row.put("decompile_status", res.status());
+                    row.put("warnings", warnings);
+                    issues.add(row);
+                }
+            }
+
+            int pageStart = Math.min(start, issues.size());
+            int end = pageStart + Math.min(limit, issues.size() - pageStart);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("version", store.currentVersion());
+            out.put("total", issues.size());
+            out.put("decompile_scan_complete", decompileComplete);
+            out.put("decompile_scanned_functions", scannedFunctions);
+            out.put("issues", issues.subList(pageStart, end));
+            if (end < issues.size()) out.put("next_cursor", ApiError.encodeCursor(gson, new OffsetCursor(end)));
+            return out;
+        });
+    }
+
+    Map<String, Object> sliceDataflow(Map<String, Object> args) throws Exception {
+        String target = ApiError.reqStr(args, "target");
+        String direction = ApiError.reqStr(args, "direction");
+        if (!List.of("backward", "forward").contains(direction)) {
+            throw new ApiError("INVALID_ARGUMENT", "direction must be backward or forward", null);
+        }
+        String varName = ApiError.optStr(args, "var_name");
+        String addrSpec = ApiError.optStr(args, "address");
+        if (varName == null && addrSpec == null) {
+            throw new ApiError("INVALID_ARGUMENT", "At least one of var_name or address must be provided", null);
+        }
+        int maxOps = ApiError.optInt(args, "max_ops", 100, 1, 500);
+
+        return ws.withReadLock(() -> {
+            Program p = ws.program();
+            Function fn = ws.resolveFunction(target);
+            ProgramWorkspace.LiveDecompile live = ws.decompileFresh(fn, DECOMPILE_TIMEOUT_SEC);
+            if (!"complete".equals(live.status()) || live.highFunction() == null) {
+                throw new ApiError("EDIT_FAILED", "Could not decompile " + fn.getName() + " for slicing", null);
+            }
+            HighFunction hf = live.highFunction();
+
+            HighSymbol targetSym = null;
+            if (varName != null) {
+                if (hf.getLocalSymbolMap() != null) {
+                    var symIt = hf.getLocalSymbolMap().getSymbols();
+                    while (symIt.hasNext()) {
+                        HighSymbol hs = symIt.next();
+                        if (!hs.isGlobal() && varName.equals(hs.getName())) {
+                            targetSym = hs;
+                            break;
+                        }
+                    }
+                }
+                if (targetSym == null) {
+                    throw new ApiError("VARIABLE_NOT_FOUND",
+                            "Variable '" + varName + "' not found in " + fn.getName(), null);
+                }
+            }
+
+            Address seedAddr = null;
+            if (addrSpec != null) {
+                seedAddr = ws.parseAddress(addrSpec);
+                if (seedAddr == null) {
+                    throw new ApiError("INVALID_ARGUMENT", "Invalid address for slice_dataflow: " + addrSpec, null);
+                }
+            }
+
+            List<Varnode> seeds = collectSliceSeeds(hf, targetSym, seedAddr, fn);
+            if (seeds.isEmpty()) {
+                throw new ApiError("NOT_FOUND", "No P-code seed found for the specified variable/address in " + fn.getName(), null);
+            }
+
+            Map<SequenceNumber, PcodeOp> slicedOps = new java.util.TreeMap<>();
+            Set<Varnode> slicedVars = new LinkedHashSet<>();
+            boolean backward = "backward".equals(direction);
+            for (Varnode seed : seeds) {
+                Set<PcodeOp> ops = backward
+                        ? DecompilerUtils.getBackwardSliceToPCodeOps(seed)
+                        : DecompilerUtils.getForwardSliceToPCodeOps(seed);
+                if (ops != null) {
+                    for (PcodeOp op : ops) {
+                        if (op != null && op.getSeqnum() != null) {
+                            slicedOps.putIfAbsent(op.getSeqnum(), op);
+                        }
+                    }
+                }
+                Set<Varnode> vns = backward
+                        ? DecompilerUtils.getBackwardSlice(seed)
+                        : DecompilerUtils.getForwardSlice(seed);
+                if (vns != null) slicedVars.addAll(vns);
+            }
+
+            Set<String> involvedVars = new LinkedHashSet<>();
+            for (Varnode vn : slicedVars) {
+                HighVariable hv = vn.getHigh();
+                if (hv != null && hv.getName() != null && !hv.getName().isBlank()) {
+                    involvedVars.add(hv.getName());
+                }
+            }
+            if (targetSym != null) involvedVars.add(targetSym.getName());
+
+            TreeSet<Address> addrSet = new TreeSet<>();
+            List<Map<String, Object>> opRows = new ArrayList<>();
+            boolean truncated = false;
+            for (PcodeOp op : slicedOps.values()) {
+                if (op.getSeqnum() != null && op.getSeqnum().getTarget() != null) {
+                    addrSet.add(op.getSeqnum().getTarget());
+                }
+                if (opRows.size() < maxOps) {
+                    Address opAddr = op.getSeqnum() != null ? op.getSeqnum().getTarget() : null;
+                    Instruction ins = opAddr == null ? null : p.getListing().getInstructionAt(opAddr);
+                    opRows.add(formatPcodeOp(p, op, ins));
+                } else {
+                    truncated = true;
+                }
+            }
+
+            Map<String, Object> seedInfo = new LinkedHashMap<>();
+            if (targetSym != null) seedInfo.put("var_name", targetSym.getName());
+            if (seedAddr != null) seedInfo.put("address", seedAddr.toString());
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("version", store.currentVersion());
+            out.put("function", Map.of(
+                    "address", fn.getEntryPoint().toString(),
+                    "name", fn.getName()));
+            out.put("direction", direction);
+            out.put("seed", seedInfo);
+            out.put("involved_variables", List.copyOf(involvedVars));
+            out.put("addresses", addrSet.stream().map(Address::toString).toList());
+            out.put("ops", opRows);
+            out.put("truncated", truncated);
+            return out;
+        });
+    }
+
+    Map<String, Object> emulateSnippet(Map<String, Object> args) throws Exception {
+        return EmulationService.emulateSnippet(ws, store, args);
+    }
+
+    private static List<Varnode> collectSliceSeeds(
+            HighFunction hf, HighSymbol sym, Address addr, Function fn) {
+        List<Varnode> seeds = new ArrayList<>();
+        if (addr != null) {
+            HighVariable symHv = sym == null ? null : sym.getHighVariable();
+            Iterator<PcodeOpAST> opsAtAddr = hf.getPcodeOps(addr);
+            while (opsAtAddr.hasNext()) {
+                PcodeOpAST op = opsAtAddr.next();
+                if (symHv != null) {
+                    if (op.getOutput() != null && symHv.equals(op.getOutput().getHigh())) {
+                        seeds.add(op.getOutput());
+                    }
+                    for (Varnode in : op.getInputs()) {
+                        if (in != null && symHv.equals(in.getHigh())) {
+                            seeds.add(in);
+                        }
+                    }
+                } else {
+                    if (op.getOutput() != null) seeds.add(op.getOutput());
+                    for (Varnode in : op.getInputs()) {
+                        if (in != null && !in.isConstant()) seeds.add(in);
+                    }
+                }
+            }
+        }
+        if (seeds.isEmpty() && sym != null && sym.getHighVariable() != null) {
+            HighVariable hv = sym.getHighVariable();
+            if (hv.getRepresentative() != null) seeds.add(hv.getRepresentative());
+            for (Varnode inst : hv.getInstances()) {
+                if (inst != null) seeds.add(inst);
+            }
+        }
+        return seeds;
+    }
+
+    private static List<String> extractDecompileWarnings(Program p, Function fn, String status, String code) {
+        List<String> warnings = new ArrayList<>();
+        if (!"complete".equals(status)) {
+            warnings.add("decompile_status=" + status);
+            return warnings;
+        }
+        String text = code == null ? "" : code;
+        Matcher m = WARNING_COMMENT_PATTERN.matcher(text);
+        while (m.find()) {
+            String msg = m.group(1).replaceAll("\\s+", " ").trim();
+            if (!msg.isEmpty()) warnings.add("WARNING: " + msg);
+        }
+        if (text.contains("UNRECOVERED_JUMPTABLE")) warnings.add("UNRECOVERED_JUMPTABLE present");
+        if (text.contains("BADSPACEBASE")) warnings.add("BADSPACEBASE present");
+        if (text.contains("in_stack_")) warnings.add("in_stack_* unresolved stack variable present");
+        if (text.contains("extraout_")) warnings.add("extraout_* register side-effect present");
+        int instrCount = 0;
+        InstructionIterator it = p.getListing().getInstructions(fn.getBody(), true);
+        while (it.hasNext() && instrCount < 10) {
+            it.next();
+            instrCount++;
+        }
+        if (instrCount >= 10) {
+            int brace = text.indexOf('{');
+            String body = brace >= 0 ? text.substring(brace + 1).replace("}", "").trim() : text.trim();
+            if (body.isEmpty() || "return;".equals(body)) {
+                warnings.add("trivial decompiled body despite >= 10 instructions");
+            }
+        }
+        return warnings;
+    }
+
+    private static String classifyIssueCategory(String status, List<String> warnings) {
+        if (!"complete".equals(status)) return status;
+        for (String w : warnings) {
+            if (w.contains("UNRECOVERED_JUMPTABLE")) return "jumptable";
+            if (w.contains("BADSPACEBASE")) return "stack_frame";
+            if (w.contains("in_stack_") || w.contains("extraout_")) return "abi_or_var";
+            if (w.contains("trivial decompiled body")) return "empty_body";
+        }
+        return "warning";
+    }
+
+    private static List<Map<String, Object>> buildLineMap(ClangTokenGroup markup) {
+        List<ClangLine> lines = DecompilerUtils.toLines(markup);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (ClangLine line : lines) {
+            TreeSet<Address> addrs = new TreeSet<>();
+            for (ClangToken tok : line.getAllTokens()) {
+                Address a = tok.getMinAddress();
+                if (a != null) addrs.add(a);
+            }
+            if (addrs.isEmpty()) continue;
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("line", line.getLineNumber());
+            row.put("min_address", addrs.first().toString());
+            row.put("max_address", addrs.last().toString());
+            row.put("addresses", addrs.stream().map(Address::toString).toList());
+            out.add(row);
+        }
+        return out;
+    }
+
+    private static List<Map<String, Object>> extractHighPcode(Program p, HighFunction hf, boolean[] truncatedOut) {
+        List<Map<String, Object>> ops = new ArrayList<>();
+        Iterator<PcodeOpAST> it = hf.getPcodeOps();
+        while (it.hasNext()) {
+            PcodeOpAST op = it.next();
+            if (ops.size() >= MAX_PCODE_OPS) {
+                truncatedOut[0] = true;
+                break;
+            }
+            ops.add(formatPcodeOp(p, op, null));
+        }
+        return ops;
+    }
+
+    private static List<Map<String, Object>> extractRawPcode(Program p, Function fn, boolean[] truncatedOut) {
+        List<Map<String, Object>> ops = new ArrayList<>();
+        InstructionIterator it = p.getListing().getInstructions(fn.getBody(), true);
+        while (it.hasNext()) {
+            Instruction ins = it.next();
+            for (PcodeOp op : ins.getPcode()) {
+                if (ops.size() >= MAX_PCODE_OPS) {
+                    truncatedOut[0] = true;
+                    return ops;
+                }
+                ops.add(formatPcodeOp(p, op, ins));
+            }
+        }
+        return ops;
+    }
+
+    private static Map<String, Object> formatPcodeOp(Program p, PcodeOp op, Instruction ins) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        SequenceNumber seq = op.getSeqnum();
+        if (seq != null && seq.getTarget() != null) {
+            row.put("address", seq.getTarget().toString());
+            row.put("seq", seq.getTime());
+        } else if (ins != null) {
+            row.put("address", ins.getAddress().toString());
+        }
+        if (ins != null) {
+            row.put("instruction", ins.toString());
+        }
+        row.put("mnemonic", op.getMnemonic());
+        row.put("output", formatVarnode(p, op.getOutput()));
+        List<String> inputs = new ArrayList<>(op.getNumInputs());
+        for (Varnode in : op.getInputs()) {
+            inputs.add(formatVarnode(p, in));
+        }
+        row.put("inputs", inputs);
+        return row;
+    }
+
+    private static String formatVarnode(Program p, Varnode vn) {
+        if (vn == null) return null;
+        if (vn.isConstant()) return "const(0x" + Long.toHexString(vn.getOffset()) + ":" + vn.getSize() + ")";
+        if (vn.isRegister()) {
+            Register reg = p.getRegister(vn);
+            return reg != null ? reg.getName() : "reg(0x" + Long.toHexString(vn.getOffset()) + ":" + vn.getSize() + ")";
+        }
+        HighVariable hv = vn.getHigh();
+        if (hv != null && hv.getName() != null && !hv.getName().isBlank()) {
+            return hv.getName() + ":" + vn.getSize();
+        }
+        if (vn.isUnique()) return "unique(0x" + Long.toHexString(vn.getOffset()) + ":" + vn.getSize() + ")";
+        if (vn.isAddress()) return "ram(" + vn.getAddress() + ":" + vn.getSize() + ")";
+        return vn.toString();
     }
 
     Map<String, Object> disassemble(Map<String, Object> args) throws Exception {
@@ -393,6 +984,17 @@ final class InspectService {
                 String eol = ins.getComment(CommentType.EOL);
                 if (pre != null && !pre.isEmpty()) row.put("pre_comment", pre);
                 if (eol != null && !eol.isEmpty()) row.put("eol_comment", eol);
+                List<Equate> eqs = p.getEquateTable().getEquates(ins.getAddress());
+                if (eqs != null && !eqs.isEmpty()) {
+                    List<Map<String, Object>> eqRows = new ArrayList<>(eqs.size());
+                    for (Equate eq : eqs) {
+                        eqRows.add(Map.of(
+                                "name", eq.getName(),
+                                "value", eq.getValue(),
+                                "hex", "0x" + Long.toHexString(eq.getValue())));
+                    }
+                    row.put("equates", eqRows);
+                }
                 rows.add(row);
                 taken++;
             }
@@ -761,7 +1363,7 @@ final class InspectService {
         });
     }
 
-    private static Map<String, Object> describeType(DataType type) {
+    static Map<String, Object> describeType(DataType type) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("name", type.getName());
         row.put("path", type.getPathName());
