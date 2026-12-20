@@ -162,8 +162,8 @@
             {#if snap.manifest.language}
               <Badge color="white">{snap.manifest.language}</Badge>
             {/if}
-            {#if snap.manifest.compiler}
-              <Badge color="white">{snap.manifest.compiler}</Badge>
+            {#if snap.manifest.compiler_spec}
+              <Badge color="white">{snap.manifest.compiler_spec}</Badge>
             {/if}
             {#if snap.manifest.binary_sha256}
               <Badge color="blue">sha:{snap.manifest.binary_sha256.slice(0, 10)}</Badge>

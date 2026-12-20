@@ -71,7 +71,7 @@ export type StatusResponse = {
   ghidra_version: string;
   format: string;
   language: string;
-  compiler: string;
+  compiler_spec: string;
   endian: string;
   function_count: number;
   type_count: number;

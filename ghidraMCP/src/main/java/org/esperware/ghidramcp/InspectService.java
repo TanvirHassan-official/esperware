@@ -142,7 +142,7 @@ final class InspectService {
         out.put("analysis_version", ws.analysisVersion());
         out.put("format", p.getExecutableFormat());
         out.put("language", p.getLanguageID().getIdAsString());
-        out.put("compiler", p.getCompilerSpec().getCompilerSpecID().getIdAsString());
+        out.put("compiler_spec", p.getCompilerSpec().getCompilerSpecID().getIdAsString());
         out.put("endian", p.getMemory().isBigEndian() ? "big" : "little");
         out.put("function_count", fnCount);
         out.put("type_count", p.getDataTypeManager().getDataTypeCount(false));
@@ -1033,12 +1033,12 @@ final class InspectService {
 
             List<Map<String, Object>> xrefs = new ArrayList<>();
             if (fn != null && ("callers".equals(finalKind) || "all".equals(finalKind))) {
-                for (Function caller : fn.getCallingFunctions(TaskMonitor.DUMMY)) {
+                for (Function caller : CallEdges.callers(p, fn)) {
                     xrefs.add(Map.of("kind", "caller", "address", caller.getEntryPoint().toString(), "name", caller.getName()));
                 }
             }
             if (fn != null && ("callees".equals(finalKind) || "all".equals(finalKind))) {
-                for (Function callee : fn.getCalledFunctions(TaskMonitor.DUMMY)) {
+                for (Function callee : CallEdges.callees(p, fn)) {
                     xrefs.add(Map.of("kind", "callee", "address", callee.getEntryPoint().toString(), "name", callee.getName()));
                 }
             }

@@ -427,7 +427,7 @@ final class ProgramExporter {
                     Instruction ins = insIt.next();
                     EdgeSource source = new EdgeSource(ins.getAddress(), fn);
                     for (Reference r : program.getReferenceManager().getReferencesFrom(ins.getAddress())) {
-                        if (r.getReferenceType().isCall()) {
+                        if (r.getReferenceType().isCall() || CallEdges.tailCallee(program, fn, r) != null) {
                             Address to = r.getToAddress();
                             Function callee = program.getFunctionManager().getFunctionAt(to);
                             String toName;
@@ -458,7 +458,7 @@ final class ProgramExporter {
                     }
                 }
 
-                // -O1 tail calls can lower to jumps without isCall() refType.
+                // Calls that no instruction reference above recorded.
                 List<Function> called = new ArrayList<>(fn.getCalledFunctions(TaskMonitor.DUMMY));
                 called.sort(Comparator.comparing(Function::getEntryPoint));
                 for (Function callee : called) {

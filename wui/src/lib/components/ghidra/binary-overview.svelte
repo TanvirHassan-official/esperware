@@ -54,7 +54,7 @@
       <Card.Content class="space-y-2 font-mono text-xs">
         <div class="flex items-center justify-between gap-2">
           <span>Compiler</span>
-          <Badge color="blue">{status.compiler}</Badge>
+          <Badge color="blue">{status.compiler_spec}</Badge>
         </div>
         <div class="flex items-center justify-between gap-2">
           <span>Functions</span>

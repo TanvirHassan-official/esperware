@@ -576,6 +576,51 @@ class HeadlessServerE2ETest {
         srv.shutdownAndAwait();
     }
 
+    @Test
+    void volatileGlobalsSurviveRetypeAndRevert() throws Exception {
+        RunningServer srv = startServer("volatile", true);
+        StreamableMcpClient rw = new StreamableMcpClient(srv.baseUrl + "/mcp/rw", "volatile-rw");
+        assertTrue(rw.callOk("program_info", Map.of()).has("compiler_spec"));
+
+        // transform(), the caller of mix(), is what stores to the globals.
+        String mixAddr = rw.callOk("search_code", Map.of("query", "7feb352d", "scope", "pseudocode"))
+                .getAsJsonArray("matches").get(0).getAsJsonObject().get("address").getAsString();
+        String transformAddr = rw.callOk("get_xrefs", Map.of("target", mixAddr, "kind", "callers"))
+                .getAsJsonArray("xrefs").get(0).getAsJsonObject().get("address").getAsString();
+
+        JsonObject dec = rw.callOk("decompile", Map.of("target", transformAddr));
+        String before = dec.get("pseudocode").getAsString();
+
+        List<Map<String, Object>> mark = new ArrayList<>();
+        List<Map<String, Object>> retype = new ArrayList<>();
+        for (JsonElement el : dec.getAsJsonArray("globals")) {
+            String address = el.getAsJsonObject().get("address").getAsString();
+            mark.add(Map.of("op", "set_global_type", "target", address, "type", "uint",
+                    "allow_resize", true, "volatile", true));
+            retype.add(Map.of("op", "set_global_type", "target", address, "type", "uint"));
+        }
+        assertFalse(mark.isEmpty(), before);
+        rw.callOk("apply_edits", Map.of("expected_version", 0, "edits", mark));
+        String marked = rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString();
+        assertNotEquals(before, marked);
+
+        // A retype that does not mention volatile keeps the mark.
+        rw.callOk("apply_edits", Map.of("expected_version", 1, "edits", retype));
+        assertEquals(marked, rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString());
+
+        // Without a type only the mark changes, and revert brings it back.
+        List<Map<String, Object>> unmark = retype.stream()
+                .map(op -> Map.of("op", "set_global_type", "target", op.get("target"), "volatile", false))
+                .toList();
+        rw.callOk("apply_edits", Map.of("expected_version", 2, "edits", unmark));
+        assertNotEquals(marked, rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString());
+        rw.callOk("revert", Map.of("to_version", 2, "expected_version", 3));
+        assertEquals(marked, rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString());
+        rw.callOk("revert", Map.of("to_version", 0, "expected_version", 4));
+        assertEquals(before, rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString());
+        srv.shutdownAndAwait();
+    }
+
     private static void assertErrorText(ToolCallResult result, String expected) {
         assertTrue(result.isError(), result.body().toString());
         String message = result.body().getAsJsonObject("error").get("message").getAsString();

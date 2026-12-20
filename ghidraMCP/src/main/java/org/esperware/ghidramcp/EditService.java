@@ -13,6 +13,7 @@ import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.MutabilitySettingsDefinition;
 import ghidra.program.model.data.Array;
 import ghidra.program.model.data.BuiltInDataType;
 import ghidra.program.model.data.CategoryPath;
@@ -1215,6 +1216,9 @@ final class EditService {
         }
         if (addr == null) addr = resolveGlobal(target).address;
 
+        Boolean isVolatile = op.get("volatile") == null ? null : ApiError.optBool(op, "volatile", false);
+        if (isVolatile != null && op.get("type") == null) return setGlobalVolatile(op, addr, isVolatile, impact);
+
         DataType newType = parseType(ApiError.reqStr(op, "type"));
         int explicitLen = op.get("length") == null ? 0 : ApiError.optInt(op, "length", 0, 1, 1_048_576);
         int newLen = newType.getLength() > 0 ? newType.getLength() : explicitLen;
@@ -1277,17 +1281,13 @@ final class EditService {
                 ? p.getListing().createData(addr, newType)
                 : p.getListing().createData(addr, newType, newLen);
         applyCommentsToData(newData, preservedStartComments, op.get("comments"));
+        // A retype keeps the volatile mark of the unit it replaces unless the edit says otherwise.
+        boolean wasVolatile = priorUnits.stream()
+                .anyMatch(cd -> cd.isVolatile() && cd.address().equals(newData.getAddress().toString()));
+        if (isVolatile != null ? isVolatile : wasVolatile) setMutability(newData, true);
 
         String fnHint = ApiError.optStr(op, "function");
-        if (impact != null) {
-            Map<String, Function> refs = new LinkedHashMap<>();
-            addReferencingFunctions(p, addr, clearEnd, refs, MAX_AUTO_GLOBAL_REFS);
-            for (Function rf : refs.values()) impact.dataOrTypeChangedFuncs.add(rf.getEntryPoint());
-            if (fnHint != null) {
-                Function hinted = ws.resolveFunction(fnHint);
-                impact.dataOrTypeChangedFuncs.add(hinted.getEntryPoint());
-            }
-        }
+        recordDataChange(addr, clearEnd, fnHint, impact);
         long clearLen = clearEnd.subtract(addr) + 1L;
         List<Map<String, Object>> inv = new ArrayList<>();
         Map<String, Object> clearInv = new LinkedHashMap<>();
@@ -1300,6 +1300,47 @@ final class EditService {
             inv.add(cd.toRestoreOp(fnHint));
         }
         return inv;
+    }
+
+    /** set_global_type without a type: mark or unmark the existing data unit as volatile. */
+    private List<Map<String, Object>> setGlobalVolatile(
+            Map<String, Object> op, Address addr, boolean isVolatile, ProgramAnalyzer.CommitImpact impact)
+            throws Exception {
+        Data data = ws.program().getListing().getDefinedDataAt(addr);
+        if (data == null) {
+            throw new ApiError("UNSAFE_GLOBAL_TYPE",
+                    "No data is defined at " + addr + "; pass type together with volatile", null);
+        }
+        boolean old = isVolatile(data);
+        setMutability(data, isVolatile);
+        String fnHint = ApiError.optStr(op, "function");
+        recordDataChange(addr, data.getMaxAddress(), fnHint, impact);
+        Map<String, Object> inv = new LinkedHashMap<>();
+        inv.put("op", "set_global_type");
+        inv.put("target", addr.toString());
+        inv.put("volatile", old);
+        if (fnHint != null) inv.put("function", fnHint);
+        return List.of(inv);
+    }
+
+    private void recordDataChange(Address start, Address end, String fnHint, ProgramAnalyzer.CommitImpact impact) {
+        if (impact == null) return;
+        Map<String, Function> refs = new LinkedHashMap<>();
+        addReferencingFunctions(ws.program(), start, end, refs, MAX_AUTO_GLOBAL_REFS);
+        for (Function rf : refs.values()) impact.dataOrTypeChangedFuncs.add(rf.getEntryPoint());
+        if (fnHint != null) impact.dataOrTypeChangedFuncs.add(ws.resolveFunction(fnHint).getEntryPoint());
+    }
+
+    private static boolean isVolatile(Data data) {
+        return MutabilitySettingsDefinition.DEF.getChoice(data) == MutabilitySettingsDefinition.VOLATILE;
+    }
+
+    private static void setMutability(Data data, boolean isVolatile) {
+        if (isVolatile) {
+            MutabilitySettingsDefinition.DEF.setChoice(data, MutabilitySettingsDefinition.VOLATILE);
+        } else {
+            MutabilitySettingsDefinition.DEF.clear(data);
+        }
     }
 
     private List<Map<String, Object>> clearDataOp(Map<String, Object> op) throws Exception {
@@ -2378,7 +2419,8 @@ final class EditService {
                     d.getAddress().toString(),
                     d.getDataType().getPathName(),
                     d.getLength(),
-                    commentsToStringMap(captureComments(d))));
+                    commentsToStringMap(captureComments(d)),
+                    isVolatile(d)));
         }
         return list;
     }
@@ -2425,7 +2467,7 @@ final class EditService {
 
     private record GlobalHandle(Symbol symbol, Address address) {}
 
-    private record CapturedData(String address, String typePath, int length, Map<String, String> comments) {
+    private record CapturedData(String address, String typePath, int length, Map<String, String> comments, boolean isVolatile) {
         Map<String, Object> toRestoreOp(String fnHint) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("op", "set_global_type");
@@ -2433,6 +2475,7 @@ final class EditService {
             m.put("type", typePath);
             if (length > 0) m.put("length", length);
             m.put("allow_resize", true);
+            if (isVolatile) m.put("volatile", true);
             if (!comments.isEmpty()) m.put("comments", comments);
             if (fnHint != null) m.put("function", fnHint);
             return m;
