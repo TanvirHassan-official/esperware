@@ -225,7 +225,8 @@ final class McpEndpoints implements AutoCloseable {
                                             + "create_function{op,target,name?}, "
                                             + "rename_function{op,target,new_name}, "
                                             + "rename_var{op,function,var_name,new_name}, "
-                                            + "set_var_type{op,function,var_name,type}, "
+                                            + "set_var_type{op,function,var_name,type,allow_resize?} "
+                                            + "(allow_resize=true replaces the stack locals a longer type covers), "
                                             + "rename_global{op,target,new_name,function?}, "
                                             + "set_global_type{op,target,type?,volatile?,allow_resize?,function?} "
                                             + "(volatile=true keeps the decompiler from dropping or reordering accesses, e.g. to a flag another "
@@ -236,6 +237,8 @@ final class McpEndpoints implements AutoCloseable {
                                             + "set_function_flags{op,target,no_return?,inline?,call_fixup?,thunk_target?}, "
                                             + "manage_xref{op,action(add|remove),from,to,ref_type?,operand_index?}, "
                                             + "set_equate{op,address,operand_index,name,value?}, "
+                                            + "set_flow_override{op,address,flow(none|branch|call|call_return|return)} "
+                                            + "(call_return turns a tail jump through a pointer into a call and clears its jumptable warning), "
                                             + "set_union_field{op,function,address,union_type,field,slot?}, "
                                             + "fix_code_unit{op,action(disassemble|clear|create_array|set_function_body),target,...}, "
                                             + "set_comment{op,target,comment_type?(function|plate|pre|eol|var),var_name?,text}.",

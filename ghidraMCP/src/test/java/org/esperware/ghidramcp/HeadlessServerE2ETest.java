@@ -621,6 +621,44 @@ class HeadlessServerE2ETest {
         srv.shutdownAndAwait();
     }
 
+    @Test
+    void functionPointerTypedefsAndFlowOverridesCanBeApplied() throws Exception {
+        RunningServer srv = startServer("flow-override", true);
+        StreamableMcpClient rw = new StreamableMcpClient(srv.baseUrl + "/mcp/rw", "flow-rw");
+        String mixAddr = rw.callOk("search_code", Map.of("query", "7feb352d", "scope", "pseudocode"))
+                .getAsJsonArray("matches").get(0).getAsJsonObject().get("address").getAsString();
+        String transformAddr = rw.callOk("get_xrefs", Map.of("target", mixAddr, "kind", "callers"))
+                .getAsJsonArray("xrefs").get(0).getAsJsonObject().get("address").getAsString();
+
+        // A function-pointer typedef shares its name with its function definition; a signature must still resolve it.
+        rw.callOk("define_type", Map.of("expected_version", 0, "c_declaration", "typedef void (*hook_fn)(long);"));
+        rw.callOk("apply_edits", Map.of("expected_version", 1, "edits", List.of(Map.of("op", "set_signature",
+                "target", transformAddr, "signature", "uint transform_fn(hook_fn hook, uint seed)"))));
+        String before = rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString();
+        assertTrue(before.contains("hook_fn"), before);
+
+        // The packed attribute must pack, not be dropped by the C parser.
+        JsonObject packed = rw.callOk("define_type", Map.of("expected_version", 2,
+                "c_declaration", "typedef struct __attribute__((packed)) { char a; int b; } PackedPair;"));
+        assertEquals(5, packed.getAsJsonArray("defined_types").get(0).getAsJsonObject().get("size").getAsInt());
+
+        String callAddr = null;
+        for (JsonElement el : rw.callOk("disassemble", Map.of("target", transformAddr, "max_instructions", 60))
+                .getAsJsonArray("instructions")) {
+            JsonObject ins = el.getAsJsonObject();
+            if (callAddr == null && "CALL".equals(ins.get("mnemonic").getAsString())) {
+                callAddr = ins.get("address").getAsString();
+            }
+        }
+        assertNotNull(callAddr);
+        rw.callOk("apply_edits", Map.of("expected_version", 3, "edits", List.of(
+                Map.of("op", "set_flow_override", "address", callAddr, "flow", "call_return"))));
+        assertNotEquals(before, rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString());
+        rw.callOk("revert", Map.of("to_version", 3, "expected_version", 4));
+        assertEquals(before, rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString());
+        srv.shutdownAndAwait();
+    }
+
     private static void assertErrorText(ToolCallResult result, String expected) {
         assertTrue(result.isError(), result.body().toString());
         String message = result.body().getAsJsonObject("error").get("message").getAsString();

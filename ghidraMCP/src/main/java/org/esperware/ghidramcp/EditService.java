@@ -31,6 +31,7 @@ import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.data.Union;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.CodeUnit;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
@@ -90,7 +91,9 @@ final class EditService {
             "create_function", "rename_function", "rename_var", "set_var_type",
             "rename_global", "set_global_type", "set_signature", "set_comment",
             "override_callsite", "set_function_flags", "manage_xref", "set_equate",
-            "set_custom_signature", "set_union_field", "fix_code_unit");
+            "set_custom_signature", "set_union_field", "fix_code_unit", "set_flow_override");
+    private static final Pattern PACKED_ATTRIBUTE =
+            Pattern.compile("__attribute__\\s*\\(\\s*\\(\\s*(__packed__|packed)\\s*\\)\\s*\\)");
     private static final Pattern FUNCTION_POINTER_PATTERN = Pattern.compile("\\(\\s*\\*");
 
     private static final class AddTypesOnly extends DataTypeConflictHandler {
@@ -152,6 +155,12 @@ final class EditService {
         });
     }
 
+    /** CParser silently ignores the GCC packed attribute, but honors #pragma pack. */
+    private static String applyPacked(String cDecl) {
+        String stripped = PACKED_ATTRIBUTE.matcher(cDecl).replaceAll(" ");
+        return stripped.equals(cDecl) ? cDecl : "#pragma pack(push,1)\n" + stripped + "\n#pragma pack(pop)\n";
+    }
+
     Map<String, Object> defineType(ApiError.AccessMode mode, String actor, Map<String, Object> args) throws Exception {
         requireWrite(mode);
         long expected = ApiError.reqLong(args, "expected_version", store.currentVersion());
@@ -173,7 +182,7 @@ final class EditService {
             try (StandAloneDataTypeManager tempDtm = new StandAloneDataTypeManager("mcp_parse")) {
                 CParser parser = new CParser(tempDtm, true, new DataTypeManager[] {targetDtm});
                 try {
-                    parser.parse(new ByteArrayInputStream(cDecl.getBytes(StandardCharsets.UTF_8)));
+                    parser.parse(new ByteArrayInputStream(applyPacked(cDecl).getBytes(StandardCharsets.UTF_8)));
                 } catch (ParseException ex) {
                     // The parser appends every token it would have accepted; only the position helps.
                     String position = String.valueOf(ex.getMessage()).split("Was expecting", 2)[0].strip();
@@ -878,6 +887,11 @@ final class EditService {
                     Function toFn = to == null ? null : p.getFunctionManager().getFunctionContaining(to);
                     if (toFn != null) pre.touchedFunctions.putIfAbsent(toFn.getEntryPoint().toString(), toFn);
                 }
+                case "set_flow_override" -> {
+                    Address a = ws.parseAddress(ApiError.reqStr(op, "address"));
+                    Function fn = a == null ? null : p.getFunctionManager().getFunctionContaining(a);
+                    if (fn != null) pre.touchedFunctions.putIfAbsent(fn.getEntryPoint().toString(), fn);
+                }
                 case "set_equate" -> {
                     Address addr = ws.parseAddress(ApiError.reqStr(op, "address"));
                     Function fn = addr == null ? null : p.getFunctionManager().getFunctionContaining(addr);
@@ -1099,7 +1113,14 @@ final class EditService {
                 VarHandle vh = resolveVar(fn, requestedName, vars);
                 String oldPath = vh.dataTypePath();
                 boolean unstored = vh.unstored();
-                vh.setType(dt);
+                if (ApiError.optBool(op, "allow_resize", false)) removeOverlappedLocals(fn, vh, dt.getLength());
+                try {
+                    vh.setType(dt);
+                } catch (Exception ex) {
+                    if (ex.getMessage() == null || !ex.getMessage().contains("storage conflict")) throw ex;
+                    throw new ApiError("EDIT_FAILED", ex.getMessage()
+                            + " Pass allow_resize=true to replace the stack locals it covers", null);
+                }
                 yield List.of(unstored
                         ? resetVarOp(fnAddr, vh.name(), vh.name())
                         : Map.of("op", "set_var_type", "function", fnAddr, "var_name", vh.name(), "type", oldPath));
@@ -1117,6 +1138,7 @@ final class EditService {
             case "override_callsite" -> overrideCallsiteOp(op, impact);
             case "set_function_flags" -> setFunctionFlagsOp(op, impact);
             case "manage_xref" -> manageXrefOp(op, impact);
+            case "set_flow_override" -> List.of(setFlowOverrideOp(op, impact));
             case "set_equate" -> setEquateOp(op);
             case "set_custom_signature" -> setCustomSignatureOp(op, vars, impact);
             case "set_union_field" -> setUnionFieldOp(op, impact);
@@ -1131,6 +1153,17 @@ final class EditService {
             }
             default -> throw new ApiError("INVALID_ARGUMENT", "Unsupported edit op: " + kind, null);
         };
+    }
+
+    /** Removes the other stored stack locals inside the bytes a retyped stack variable will take. */
+    private static void removeOverlappedLocals(Function fn, VarHandle target, int length) {
+        Integer start = target.stackOffset();
+        if (start == null || length <= 0) return;
+        for (Variable v : fn.getLocalVariables()) {
+            if (!v.isStackVariable() || v.getName().equals(target.name())) continue;
+            int offset = v.getStackOffset();
+            if (offset < start + length && offset + v.getLength() > start) fn.removeVariable(v);
+        }
     }
 
     /** Inverse of the edit that first stored a decompiler local: forget it, so its automatic name returns. */
@@ -1402,7 +1435,7 @@ final class EditService {
             }
         }
 
-        FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), null);
+        FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), new TypeNames(p.getDataTypeManager()));
         FunctionDefinition def;
         try {
             def = parser.parse((FunctionSignature) fn.getSignature(), newSig);
@@ -1622,7 +1655,7 @@ final class EditService {
             throw new ApiError("NOT_FOUND", "No instruction at callsite " + callsiteAddr, null);
         }
         String sigText = ApiError.reqStr(op, "signature");
-        FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), null);
+        FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), new TypeNames(p.getDataTypeManager()));
         FunctionDefinition def;
         try {
             def = parser.parse(null, sigText);
@@ -1706,6 +1739,26 @@ final class EditService {
             }
         }
         return List.of(inv);
+    }
+
+    /** Changes how one instruction's flow is read, e.g. call_return for a tail jump through a pointer. */
+    private Map<String, Object> setFlowOverrideOp(Map<String, Object> op, ProgramAnalyzer.CommitImpact impact) {
+        Address addr = ws.parseAddress(ApiError.reqStr(op, "address"));
+        Instruction ins = addr == null ? null : ws.program().getListing().getInstructionAt(addr);
+        if (ins == null) {
+            throw new ApiError("INVALID_ARGUMENT", "No instruction starts at " + op.get("address"), null);
+        }
+        String flow = ApiError.reqStr(op, "flow");
+        FlowOverride next;
+        try {
+            next = FlowOverride.valueOf(flow.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            throw new ApiError("INVALID_ARGUMENT", "flow must be none, branch, call, call_return, or return", null);
+        }
+        FlowOverride old = ins.getFlowOverride();
+        ins.setFlowOverride(next);
+        if (impact != null) impact.codeOrCfgChangedAddrs.add(addr);
+        return Map.of("op", "set_flow_override", "address", addr.toString(), "flow", old.name().toLowerCase(Locale.ROOT));
     }
 
     private List<Map<String, Object>> manageXrefOp(
@@ -2369,6 +2422,8 @@ final class EditService {
             if (!baseName.isEmpty()) {
                 List<DataType> matches = new ArrayList<>();
                 dtm.findDataTypes(baseName, matches);
+                DataType preferred = trimmed.equals(baseName) ? TypeNames.preferred(dtm, baseName) : null;
+                if (preferred != null) return preferred;
                 if (matches.size() > 1) {
                     List<String> paths = matches.stream().limit(5).map(DataType::getPathName).toList();
                     throw new ApiError("AMBIGUOUS_TYPE",
@@ -2546,6 +2601,8 @@ final class EditService {
         String comment();
         /** True for a decompiler local that the program database does not hold yet. */
         boolean unstored();
+        /** Stack offset of the variable's first byte, or null when it is not on the stack. */
+        Integer stackOffset();
         void rename(String newName) throws Exception;
         void setType(DataType dt) throws Exception;
         void setComment(String text) throws Exception;
@@ -2556,6 +2613,7 @@ final class EditService {
         @Override public String dataTypePath() { return v.getDataType().getPathName(); }
         @Override public String comment() { return v.getComment(); }
         @Override public boolean unstored() { return false; }
+        @Override public Integer stackOffset() { return v.isStackVariable() ? v.getStackOffset() : null; }
         @Override public void rename(String newName) throws Exception { v.setName(newName, SourceType.USER_DEFINED); }
         @Override public void setType(DataType dt) throws Exception { v.setDataType(dt, SourceType.USER_DEFINED); }
         @Override public void setComment(String text) { v.setComment(text); }
@@ -2576,6 +2634,12 @@ final class EditService {
         @Override
         public boolean unstored() {
             return !hs.isParameter() && HighFunctionDBUtil.getFunctionVariable(hs) == null;
+        }
+
+        @Override
+        public Integer stackOffset() {
+            var storage = hs.getStorage();
+            return storage != null && storage.isStackStorage() ? storage.getStackOffset() : null;
         }
 
         @Override
