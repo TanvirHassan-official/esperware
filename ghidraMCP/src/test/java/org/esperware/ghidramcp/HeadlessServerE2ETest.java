@@ -495,6 +495,15 @@ class HeadlessServerE2ETest {
         assertEquals("set_signature", pointerError.get("op").getAsString());
         assertTrue(pointerError.get("message").getAsString().contains("define_type"), pointerError.toString());
 
+        // "void" as return_storage is accepted: the failure must come from the second edit, not the first.
+        var voidStorage = rw.callRaw("apply_edits", Map.of("expected_version", 0, "edits", List.of(
+                Map.of("op", "set_custom_signature", "target", addr,
+                        "return_type", "void", "return_storage", "void", "params", List.of()),
+                Map.of("op", "rename_var", "function", addr, "var_name", "no_such_var", "new_name", "x"))));
+        assertTrue(voidStorage.isError());
+        assertEquals(1, voidStorage.body().getAsJsonObject("error").get("edit_index").getAsInt(),
+                voidStorage.body().toString());
+
         var missing = rw.callRaw("apply_edits", Map.of("expected_version", 0, "edits", List.of(signature,
                 Map.of("op", "rename_var", "function", addr, "var_name", "no_such_var", "new_name", "x"))));
         assertTrue(missing.isError());
@@ -633,7 +642,7 @@ class HeadlessServerE2ETest {
         // A function-pointer typedef shares its name with its function definition; a signature must still resolve it.
         rw.callOk("define_type", Map.of("expected_version", 0, "c_declaration", "typedef void (*hook_fn)(long);"));
         rw.callOk("apply_edits", Map.of("expected_version", 1, "edits", List.of(Map.of("op", "set_signature",
-                "target", transformAddr, "signature", "uint transform_fn(hook_fn hook, uint seed)"))));
+                "target", transformAddr, "signature", "uint __stdcall transform_fn(hook_fn hook, uint seed)"))));
         String before = rw.callOk("decompile", Map.of("target", transformAddr)).get("pseudocode").getAsString();
         assertTrue(before.contains("hook_fn"), before);
 

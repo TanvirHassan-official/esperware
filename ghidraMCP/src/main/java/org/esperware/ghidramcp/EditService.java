@@ -141,6 +141,7 @@ final class EditService {
             Object kind = edits.get(i).get("op");
             if (!(kind instanceof String name) || !EDIT_OPS.contains(name)) {
                 throw new ApiError("INVALID_ARGUMENT", (kind == null ? "Missing op" : "Unsupported edit op: " + kind)
+                        + ("define_type".equals(kind) ? " (define_type is its own tool: call it before apply_edits)" : "")
                         + ". Each edit needs an op, one of " + String.join(", ", EDIT_OPS), null).atEdit(i, kind);
             }
         }
@@ -153,6 +154,11 @@ final class EditService {
             }
             return executeBatch("apply_edits", actor, reason, edits);
         });
+    }
+
+    /** Ghidra prints these in function headers, but its signature parser rejects them. */
+    private static String stripCallingConvention(String signature) {
+        return signature.replaceAll("\\b__(stdcall|cdecl|fastcall)\\b\\s*", "");
     }
 
     /** CParser silently ignores the GCC packed attribute, but honors #pragma pack. */
@@ -1438,7 +1444,7 @@ final class EditService {
         FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), new TypeNames(p.getDataTypeManager()));
         FunctionDefinition def;
         try {
-            def = parser.parse((FunctionSignature) fn.getSignature(), newSig);
+            def = parser.parse((FunctionSignature) fn.getSignature(), stripCallingConvention(newSig));
         } catch (ParseException ex) {
             throw new ApiError("INVALID_SIGNATURE", ex.getMessage() + functionPointerHint(newSig), null);
         }
@@ -1658,7 +1664,7 @@ final class EditService {
         FunctionSignatureParser parser = new FunctionSignatureParser(p.getDataTypeManager(), new TypeNames(p.getDataTypeManager()));
         FunctionDefinition def;
         try {
-            def = parser.parse(null, sigText);
+            def = parser.parse(null, stripCallingConvention(sigText));
         } catch (ParseException ex) {
             throw new ApiError("INVALID_SIGNATURE", ex.getMessage() + functionPointerHint(sigText), null);
         }
@@ -1916,7 +1922,8 @@ final class EditService {
         DataType retType = parseType(ApiError.reqStr(op, "return_type"));
         String retStorageSpec = ApiError.optStr(op, "return_storage");
         VariableStorage retStorage;
-        if ("void".equals(retType.getName()) && retStorageSpec == null) {
+        if ("void".equals(retType.getName())
+                && (retStorageSpec == null || "void".equalsIgnoreCase(retStorageSpec))) {
             retStorage = VariableStorage.VOID_STORAGE;
         } else {
             if (retStorageSpec == null) {
@@ -1930,6 +1937,9 @@ final class EditService {
         String newName = ApiError.optStr(op, "name");
 
         List<Variable> params = new ArrayList<>();
+        if (op.containsKey("parameters")) {
+            throw new ApiError("INVALID_ARGUMENT", "set_custom_signature takes 'params', not 'parameters'", null);
+        }
         Object rawParams = op.get("params");
         if (rawParams != null) {
             if (!(rawParams instanceof List<?> list)) {
