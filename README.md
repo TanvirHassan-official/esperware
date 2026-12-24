@@ -36,13 +36,13 @@ The build runs the unit and end-to-end tests. If any test fails, it produces no 
 Start a server with a binary. Install Python 3 and `jq` to use `just run` and `just resume`. `just run` tries ports above `32000` and prints the port when the server is ready. Use a different state directory for each running server.
 
 ```sh
-just run ./artifacts/build/dataset/e2e-fixture/gcc-O1-noinline.stripped.elf
+just run ./artifacts/build/dataset/test-e2e-fixture/gcc-O1-noinline.stripped.elf
 ```
 
 By default, `just run` stores the project and SQLite history in `/tmp/esperware-<time>-readability-fixture.stripped/run`. It stores the SHA-256 baseline cache in the matching `cache` directory. Pass a directory as the second argument to choose a different state directory:
 
 ```sh
-just run ./artifacts/build/dataset/e2e-fixture/gcc-O1-noinline.stripped.elf /tmp/my-run
+just run ./artifacts/build/dataset/test-e2e-fixture/gcc-O1-noinline.stripped.elf /tmp/my-run
 ```
 
 The readiness output contains the server endpoints. Each run gets its own port and container name, so you can run multiple binaries at once. Use the reported port with the management commands:
@@ -54,8 +54,8 @@ just logs <port>               # View container logs
 just stop <port>               # Graceful shutdown
 just resume /tmp/my-run <port> # Reopen existing project and version history
 just wui [port] [ui_port]      # Serve the WebUI and print its URL for <port>, default UI port 4173
-just dump e2e-fixture          # Export every built binary for the E2E fixture
-just dump ./artifacts/build/dataset/e2e-fixture/gcc-O1-noinline.unstripped.elf  # Export one binary
+just dump test-e2e-fixture          # Export every built binary for the E2E fixture
+just dump ./artifacts/build/dataset/test-e2e-fixture/gcc-O1-noinline.unstripped.elf  # Export one binary
 ```
 
 `just dump` writes each initial snapshot to `.tmp/<program>/<profile>/<stripped|unstripped>/`, with combined container output in the matching `.txt` file. It includes both variants when a program name is given, runs up to 16 binaries in parallel, and prints progress as jobs finish. A unique binary filename also works. Existing output or log files are not overwritten; move them elsewhere before dumping that binary again.
@@ -76,7 +76,7 @@ Requires JDK 21 and Ghidra 12.1.4 (`GHIDRA_INSTALL_DIR` or `ghidraMCP/.local/ghi
 cd ghidraMCP
 just build
 ./bin/ghidra-mcp \
- --binary ../artifacts/build/dataset/e2e-fixture/gcc-O1-noinline.stripped.elf \
+ --binary ../artifacts/build/dataset/test-e2e-fixture/gcc-O1-noinline.stripped.elf \
  --work-dir /tmp/run-01 \
  --cache-dir /tmp/ghidra-cache \
  --port 0
