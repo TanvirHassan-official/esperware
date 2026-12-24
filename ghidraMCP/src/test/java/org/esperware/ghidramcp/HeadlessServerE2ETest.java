@@ -63,12 +63,12 @@ class HeadlessServerE2ETest {
     static void setupFixture() throws Exception {
         repoDir = Path.of("").toAbsolutePath().normalize();
         Path artifactsDir = repoDir.getParent().resolve("artifacts");
-        Process build = new ProcessBuilder("just", "host", "-p", "e2e-fixture", "gcc-O1-noinline")
+        Process build = new ProcessBuilder("just", "host", "-p", "test-e2e-fixture", "gcc-O1-noinline")
                 .directory(artifactsDir.toFile())
                 .inheritIO()
                 .start();
         assertEquals(0, build.waitFor(), "just host in artifacts/ failed");
-        fixturePath = artifactsDir.resolve("build/host/e2e-fixture/gcc-O1-noinline.stripped.elf");
+        fixturePath = artifactsDir.resolve("build/host/test-e2e-fixture/gcc-O1-noinline.stripped.elf");
 
         String sysTmp = System.getProperty("java.io.tmpdir", "/tmp");
         boolean hasDot = false;
@@ -80,7 +80,7 @@ class HeadlessServerE2ETest {
         Files.createDirectories(tmpRoot.resolve("cache"));
         Files.createDirectories(tmpRoot.resolve("input"));
         Files.copy(fixturePath, tmpRoot.resolve("input/readability-fixture.elf"));
-        Files.copy(artifactsDir.resolve("build/host/e2e-fixture/gcc-O1-noinline.unstripped.elf"),
+        Files.copy(artifactsDir.resolve("build/host/test-e2e-fixture/gcc-O1-noinline.unstripped.elf"),
                 tmpRoot.resolve("input/other-fixture.elf"));
     }
 
@@ -902,7 +902,7 @@ class HeadlessServerE2ETest {
         assertTrue(mainSrc.startsWith("#include \"../types.h\"\n"), mainSrc);
         assertTrue(mainSrc.contains("int main("), mainSrc);
         List<String> fixtureLines = Files.readAllLines(
-                repoDir.getParent().resolve("artifacts/codes/e2e-fixture/readability-fixture.c"), StandardCharsets.UTF_8);
+                repoDir.getParent().resolve("artifacts/codes/test-e2e-fixture/readability-fixture.c"), StandardCharsets.UTF_8);
         int mainSourceLine = 0;
         for (int i = 0; i < fixtureLines.size(); i++) {
             if (fixtureLines.get(i).startsWith("int main(")) {

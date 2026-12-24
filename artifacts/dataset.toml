@@ -2,15 +2,15 @@
 # answer a question its source actually asks.
 
 [[rule]]
-match = "e2e-fixture"
+match = "test-e2e-fixture"
 profiles = ["gcc-O1-noinline"]
 
 [[rule]]
-match = "cpp-showcase"
+match = "test-cpp-showcase"
 profiles = ["gcc-O0", "gcc-O2", "clang-O0", "clang-O2"]
 
 [[rule]]
-match = "switch-lowering"
+match = "test-switch-lowering"
 profiles = [
   "gcc-O0",
   "gcc-O1",
@@ -27,7 +27,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "loop-forms"
+match = "test-loop-forms"
 profiles = [
   "gcc-O0",
   "gcc-O1",
@@ -43,7 +43,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "loop-nesting"
+match = "test-loop-nesting"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -57,7 +57,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "loop-control"
+match = "test-loop-control"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -68,7 +68,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "loop-vectorization"
+match = "test-loop-vectorization"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -89,7 +89,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "inline-decisions"
+match = "test-inline-decisions"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -104,7 +104,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "call-abi"
+match = "test-call-abi"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -115,7 +115,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "recursion"
+match = "test-recursion"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -128,11 +128,11 @@ profiles = [
 ]
 
 [[rule]]
-match = "long-double"
+match = "test-long-double"
 profiles = ["gcc-O0", "gcc-O2", "gcc-O2-x87", "clang-O0", "clang-O2"]
 
 [[rule]]
-match = "pthread-sync"
+match = "test-pthread-sync"
 profiles = [
   "gcc-O0-pthread",
   "gcc-O2-pthread",
@@ -141,15 +141,15 @@ profiles = [
 ]
 
 [[rule]]
-match = "lto-cross-file"
+match = "test-lto-cross-file"
 profiles = ["gcc-O2", "gcc-O2-lto", "clang-O2", "clang-O2-lto"]
 
 [[rule]]
-match = "arithmetic-lowering"
+match = "test-arithmetic-lowering"
 profiles = ["gcc-O0", "gcc-O2", "clang-O0", "clang-O2"]
 
 [[rule]]
-match = "struct-layout"
+match = "test-struct-layout"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -162,11 +162,11 @@ profiles = [
 ]
 
 [[rule]]
-match = "object-storage"
+match = "test-object-storage"
 profiles = ["gcc-O0", "gcc-O2", "clang-O0", "clang-O2"]
 
 [[rule]]
-match = "memory-idioms"
+match = "test-memory-idioms"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -177,11 +177,11 @@ profiles = [
 ]
 
 [[rule]]
-match = "dynamic-memory"
+match = "test-dynamic-memory"
 profiles = ["gcc-O0", "gcc-O2", "clang-O0", "clang-O2"]
 
 [[rule]]
-match = "stack-layout"
+match = "test-stack-layout"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -196,11 +196,11 @@ profiles = [
 ]
 
 [[rule]]
-match = "pie-relocations"
+match = "test-pie-relocations"
 profiles = ["gcc-O2", "gcc-O2-pie", "clang-O2", "clang-O2-pie"]
 
 [[rule]]
-match = "floating-point"
+match = "test-floating-point"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -211,7 +211,7 @@ profiles = [
 ]
 
 [[rule]]
-match = "libc-calls"
+match = "test-libc-calls"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -222,11 +222,11 @@ profiles = [
 ]
 
 [[rule]]
-match = "pointer-structures"
+match = "test-pointer-structures"
 profiles = ["gcc-O0", "gcc-O2", "clang-O0", "clang-O2"]
 
 [[rule]]
-match = "bit-idioms"
+match = "test-bit-idioms"
 profiles = [
   "gcc-O0",
   "gcc-O2",
@@ -239,9 +239,9 @@ profiles = [
 ]
 
 [[rule]]
-match = "glib-collections"
+match = "test-glib-collections"
 profiles = ["gcc-O0-glib", "gcc-O2-glib", "clang-O0-glib", "clang-O2-glib"]
 
 [[rule]]
-match = "atomic-operations"
+match = "test-atomic-operations"
 profiles = ["gcc-O0", "gcc-O2", "clang-O0", "clang-O2"]
